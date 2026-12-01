@@ -7,3 +7,7 @@ backend/__pycache__/
 *.py[cod]
 *.rmbk
 .DS_Store
+.venv/
+licensor/private_key.pem
+licensor/issued/
+*.lic

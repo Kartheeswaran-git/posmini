@@ -1,0 +1,107 @@
+/* ==========================================================================
+   POS screen refresh (billing page only)
+   Direction taken from Inspo references:
+   - Todoist: one warm-red accent kept for the main action; highlights are
+     soft peach tints instead of hard red rings; the CTA carries a soft glow.
+   - Minimal.so: calm grey chrome, hairline separators, colour used as a
+     small dot of punctuation, command-style search with key chips.
+   Every rule is scoped under .pos-shell so it only touches the POS screen
+   and wins over the base stylesheet regardless of load order.
+   ========================================================================== */
+
+.pos-shell {
+  --pos-canvas: #f6f5f3;
+  --pos-line: #ebe9e6;
+  --pos-line-strong: #dedbd7;
+  --pos-ink: #1f1f1f;
+  --pos-muted: #77716d;
+  --pos-tint: #fff5f2;
+  --pos-tint-line: #f5d3cc;
+  --pos-chip: #f2f1ef;
+  background: var(--pos-canvas);
+  color: var(--pos-ink);
+}
+.pos-shell strong, .pos-shell .row-amount, .pos-shell .pcard-rate strong, .pos-shell .grand-total strong, .pos-shell .step-value { font-variant-numeric: tabular-nums; }
+
+/* top bar: quiet chrome */
+.pos-shell .pos-topbar { border-bottom-color: var(--pos-line); }
+.pos-shell .pos-brand strong { letter-spacing: -.2px; }
+.pos-shell .pos-clock { color: var(--pos-ink); background: var(--pos-chip); }
+.pos-shell .top-button.exit { border-color: var(--pos-line); color: var(--pos-muted); background: #fff; }
+.pos-shell .top-button.exit:hover { border-color: var(--pos-tint-line); color: var(--accent-dark); background: var(--pos-tint); }
+.pos-shell .pos-keys { color: var(--pos-muted); }
+
+/* panels: hairlines, no heavy shadow */
+.pos-shell .pos-catalog, .pos-shell .pos-cart { border-color: var(--pos-line); box-shadow: 0 1px 2px rgba(31, 31, 31, .04); }
+
+/* command-style search */
+.pos-shell .search-box input { border-color: var(--pos-line); background: #fff; }
+.pos-shell .search-box input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+.pos-shell .search-box kbd { color: var(--pos-muted); background: var(--pos-chip); border-color: var(--pos-line); }
+.pos-shell .pos-toolbar .pill-button { border-color: var(--pos-line); color: var(--pos-ink); font-weight: 650; }
+.pos-shell .pos-toolbar .pill-button:hover { background: var(--pos-chip); }
+.pos-shell .pos-toolbar .pill-button .badge { color: var(--accent-dark); background: var(--pos-tint); }
+
+/* tabs -> segmented control */
+.pos-shell .pos-catalog .tabs { align-self: flex-start; display: inline-flex; gap: 2px; margin: 12px 0 0; padding: 4px; border: 0; border-radius: 8px; background: var(--pos-chip); }
+.pos-shell .pos-catalog .tab { min-width: 0; min-height: 38px; padding: 0 16px; border-radius: 6px; color: var(--pos-muted); font-size: 14px; font-weight: 650; }
+.pos-shell .pos-catalog .tab::after { display: none; }
+.pos-shell .pos-catalog .tab:hover { color: var(--pos-ink); }
+.pos-shell .pos-catalog .tab.active { color: var(--pos-ink); background: #fff; box-shadow: 0 1px 2px rgba(31, 31, 31, .1); }
+.pos-shell .pos-catalog .tab .badge { min-width: 22px; height: 22px; margin-left: 8px; color: var(--pos-muted); background: rgba(31, 31, 31, .06); font-size: 11.5px; }
+.pos-shell .pos-catalog .tab.active .badge { color: var(--accent-dark); background: var(--pos-tint); }
+
+/* product tiles */
+.pos-shell .pcard.simple { border-color: var(--pos-line); box-shadow: none; transition: border-color .12s, background .12s, transform .06s; }
+.pos-shell .pcard.simple:hover:not(:disabled) { border-color: var(--pos-line-strong); box-shadow: 0 4px 14px rgba(31, 31, 31, .06); }
+.pos-shell .pcard.simple.in-cart { border-color: var(--pos-tint-line); background: var(--pos-tint); box-shadow: none; }
+.pos-shell .pcard.simple.picked { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+.pos-shell .pcard.simple .pcard-badge { top: auto; bottom: 10px; right: 12px; padding: 2px 8px; color: var(--accent-dark); background: #fff; border: 1px solid var(--pos-tint-line); font-size: 11px; }
+.pos-shell .pcard.simple .size-badge { position: relative; color: var(--pos-ink); background: var(--pos-chip); }
+.pos-shell .pcard.simple .size-badge small { color: var(--pos-muted); opacity: 1; }
+.pos-shell .pcard.simple .size-badge::after { position: absolute; top: -3px; right: -3px; width: 9px; height: 9px; border: 2px solid #fff; border-radius: 50%; content: ""; }
+.pos-shell .pcard.simple.in-cart .size-badge::after { border-color: var(--pos-tint); }
+.pos-shell .pcard.bag .size-badge::after { background: var(--accent); }
+.pos-shell .pcard.loose .size-badge::after { background: #0d9488; }
+.pos-shell .pcard.other .size-badge::after { background: #7c3aed; }
+.pos-shell .pcard.simple .pcard-name { letter-spacing: -.1px; }
+.pos-shell .pcard.simple .pcard-rate small, .pos-shell .pcard.simple .pcard-stock { color: var(--pos-muted); }
+.pos-shell .pcard.simple .pcard-stock { border-top-color: var(--pos-line); }
+.pos-shell .pcard.simple.in-cart .pcard-stock { border-top-color: var(--pos-tint-line); }
+
+/* bill panel */
+.pos-shell .cart-head, .pos-shell .cart-customer { border-bottom-color: var(--pos-line); }
+.pos-shell .cart-head h2 { letter-spacing: -.3px; }
+.pos-shell #cust-input, .pos-shell .cart-customer .cart-meta .text-button { border-color: var(--pos-line); }
+.pos-shell .cart-row.simple { border-bottom-color: var(--pos-line); }
+.pos-shell .cart-row.simple.over { background: transparent; }
+.pos-shell .cart-row.flash { animation: pos-flash 1.1s ease-out; }
+@keyframes pos-flash { from { background: var(--pos-tint); } to { background: transparent; } }
+.pos-shell .cart-row.simple .weight { color: var(--pos-muted); }
+.pos-shell .cart-row.simple .line-top b { letter-spacing: -.1px; }
+
+/* steppers: neutral, not red */
+.pos-shell .step { color: var(--pos-ink); background: var(--pos-chip); }
+.pos-shell .step:hover { background: #e7e5e2; }
+.pos-shell .step.plus { color: #fff; background: var(--pos-ink); }
+.pos-shell .step.plus:hover { background: #000; }
+.pos-shell .line-controls .stepper.big .step-value { border-color: var(--pos-line); }
+.pos-shell .line-edit { background: var(--pos-chip); }
+
+/* totals + payment */
+.pos-shell .cart-footer { border-top-color: var(--pos-line); background: #fcfbfa; }
+.pos-shell .sum-row { color: var(--pos-muted); }
+.pos-shell .sum-row b { color: var(--pos-ink); }
+.pos-shell .cart-footer .grand-total { border: 1px solid var(--pos-tint-line); color: var(--pos-ink); background: var(--pos-tint); }
+.pos-shell .cart-footer .grand-total span { color: var(--pos-muted); font-weight: 700; opacity: 1; }
+.pos-shell .cart-footer .grand-total strong { color: var(--accent-dark); letter-spacing: -.6px; }
+.pos-shell .pay-modes { gap: 2px; padding: 3px; border-radius: 8px; background: var(--pos-chip); }
+.pos-shell .pay-modes .chip { border: 0; color: var(--pos-muted); background: transparent; }
+.pos-shell .pay-modes .chip:hover { color: var(--pos-ink); }
+.pos-shell .pay-modes .chip.on { color: var(--pos-ink); background: #fff; box-shadow: 0 1px 2px rgba(31, 31, 31, .12); }
+.pos-shell .tender-chips .chip { color: var(--pos-ink); background: #fff; border: 1px solid var(--pos-line); }
+.pos-shell .tender-chips .chip:hover { border-color: var(--pos-line-strong); }
+.pos-shell #received { border-color: var(--pos-line); }
+.pos-shell .cart-actions .secondary { border-color: var(--pos-line); }
+.pos-shell .cart-actions .primary.big { box-shadow: 0 8px 22px rgba(211, 47, 47, .28); }
+.pos-shell .cart-actions .primary.big:disabled { box-shadow: none; }

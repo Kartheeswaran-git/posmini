@@ -8,20 +8,30 @@ listens on the network; the webview talks to 127.0.0.1 only.
 from __future__ import annotations
 
 import base64
+import functools
+import binascii
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+import re
+import socket
+import struct
+import threading
+import time
+import urllib.request
+import uuid
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
@@ -61,16 +71,56 @@ def now() -> str:
     return india_now().isoformat(timespec="seconds")
 
 
-def money(value: Any) -> float:
-    return float(Decimal(str(value or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+def money(value: Any, label: str = "Amount") -> float:
+    try:
+        number = Decimal(str(value if value not in (None, "") else 0).strip())
+    except (InvalidOperation, ValueError) as error:
+        raise ValueError(f"{label} must be a valid number") from error
+    if not number.is_finite():
+        raise ValueError(f"{label} must be a valid number")
+    return float(number.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
-def db() -> sqlite3.Connection:
-    connection = sqlite3.connect(DB_PATH, timeout=30)
+def non_negative(value: Any, label: str) -> float:
+    amount = money(value, label)
+    if amount < 0:
+        raise ValueError(f"{label} cannot be negative")
+    return amount
+
+
+GSTIN_PATTERN = re.compile(r"^[0-9]{2}[A-Z0-9]{10}[0-9A-Z]{3}$")
+
+
+def gstin(value: Any) -> str:
+    text = str(value or "").upper().replace(" ", "").strip()
+    if text and not GSTIN_PATTERN.match(text):
+        raise ValueError("GSTIN must be 15 characters, e.g. 33AAAAA0000A1Z5")
+    return text
+
+
+@contextmanager
+def db(write: bool = False) -> Iterator[sqlite3.Connection]:
+    """Open a connection that is always closed.
+
+    Write blocks take the SQLite write lock up front (BEGIN IMMEDIATE) so
+    concurrent requests cannot allocate the same invoice number.
+    """
+    connection = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA journal_mode = WAL")
-    return connection
+    connection.execute("PRAGMA synchronous = NORMAL")
+    try:
+        if write:
+            connection.execute("BEGIN IMMEDIATE")
+        yield connection
+        if write:
+            connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.close()
 
 
 SCHEMA = """
@@ -146,6 +196,10 @@ CREATE TABLE IF NOT EXISTS payments (
 CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);
 CREATE INDEX IF NOT EXISTS idx_invoices_date ON invoices(invoice_date);
 CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(payment_date);
+CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice ON invoice_items(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_payments_customer ON payments(customer_id);
+CREATE INDEX IF NOT EXISTS idx_customers_phone ON customers(phone);
+CREATE INDEX IF NOT EXISTS idx_purchases_date ON purchases(bill_date);
 """
 
 
@@ -155,6 +209,8 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "email": "TEXT NOT NULL DEFAULT ''",
         "website": "TEXT NOT NULL DEFAULT ''",
         "invoice_terms": "TEXT NOT NULL DEFAULT ''",
+        "thermal_printer": "TEXT NOT NULL DEFAULT ''",
+        "a4_printer": "TEXT NOT NULL DEFAULT ''",
     },
     "invoices": {
         "due_date": "TEXT NOT NULL DEFAULT ''",
@@ -172,6 +228,9 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "shipping_charge": "REAL NOT NULL DEFAULT 0",
         "shipping_gst_rate": "REAL NOT NULL DEFAULT 0",
         "shipping_tax": "REAL NOT NULL DEFAULT 0",
+    },
+    "products": {
+        "bag_size": "REAL NOT NULL DEFAULT 0",
     },
     "invoice_items": {
         "description": "TEXT NOT NULL DEFAULT ''",
@@ -191,7 +250,11 @@ def ensure_columns(con: sqlite3.Connection) -> None:
 
 def initialise() -> None:
     with db() as con:
-        con.executescript(SCHEMA)
+        con.execute("PRAGMA journal_mode = WAL")
+    with db(write=True) as con:
+        for statement in SCHEMA.split(";"):
+            if statement.strip():
+                con.execute(statement)
         ensure_columns(con)
         con.execute("INSERT OR IGNORE INTO settings (id) VALUES (1)")
 
@@ -212,16 +275,23 @@ def next_number(con: sqlite3.Connection, table: str, column: str, prefix: str) -
 
 
 def customer_code(con: sqlite3.Connection) -> str:
-    count = con.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
-    return f"CUS-{count + 1:04d}"
+    last = con.execute("SELECT COALESCE(MAX(id), 0) FROM customers").fetchone()[0]
+    code = f"CUS-{last + 1:04d}"
+    while con.execute("SELECT 1 FROM customers WHERE code = ?", (code,)).fetchone():
+        last += 1
+        code = f"CUS-{last + 1:04d}"
+    return code
 
 
 def payload_text(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
-    length = int(handler.headers.get("Content-Length", "0"))
+    length = int(handler.headers.get("Content-Length") or "0")
     try:
-        return json.loads(handler.rfile.read(length) or b"{}")
-    except json.JSONDecodeError as error:
+        data = json.loads(handler.rfile.read(length) or b"{}") if length > 0 else {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise ValueError("Invalid JSON request") from error
+    if not isinstance(data, dict):
+        raise ValueError("Invalid JSON request")
+    return data
 
 
 def require(value: Any, label: str) -> str:
@@ -236,24 +306,98 @@ def get_settings() -> dict[str, Any]:
 
 
 def save_settings(data: dict[str, Any]) -> dict[str, Any]:
-    allowed = ["business_name", "tagline", "address", "phone", "email", "website", "gstin", "state", "state_code", "fiscal_year", "invoice_prefix", "invoice_terms"]
+    allowed = ["business_name", "tagline", "address", "phone", "email", "website", "gstin", "state", "state_code", "fiscal_year", "invoice_prefix", "invoice_terms", "thermal_printer", "a4_printer"]
     fields = {key: str(data[key]).strip() for key in allowed if key in data}
+    if "business_name" in fields:
+        require(fields["business_name"], "Business name")
+    if "invoice_prefix" in fields:
+        prefix = require(fields["invoice_prefix"], "Invoice prefix").upper()
+        if not re.fullmatch(r"[A-Z0-9]{1,10}", prefix):
+            raise ValueError("Invoice prefix may use only letters and numbers (max 10)")
+        fields["invoice_prefix"] = prefix
+    if "gstin" in fields:
+        fields["gstin"] = gstin(fields["gstin"])
     if not fields:
         return get_settings()
-    with db() as con:
+    with db(write=True) as con:
         con.execute("UPDATE settings SET " + ", ".join(f"{key} = ?" for key in fields) + " WHERE id = 1", tuple(fields.values()))
     return get_settings()
 
 
 def dashboard() -> dict[str, Any]:
-    today = india_now().date().isoformat()
+    """Everything the overview screen shows, in one read-only snapshot."""
+    current = india_now().date()
+    today = current.isoformat()
+    yesterday = (current - timedelta(days=1)).isoformat()
+    month_start = current.replace(day=1).isoformat()
+    trend_start = (current - timedelta(days=13)).isoformat()
     with db() as con:
-        sales = one(con.execute("SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount FROM invoices WHERE invoice_date = ?", (today,))) or {}
-        stock = one(con.execute("SELECT COUNT(*) count, COALESCE(SUM(stock_qty * purchase_price), 0) amount FROM products WHERE active = 1")) or {}
-        due = one(con.execute("SELECT COUNT(*) count, COALESCE(SUM(outstanding), 0) amount FROM customers WHERE outstanding > 0")) or {}
-        low = rows(con.execute("SELECT id, name, stock_qty, reorder_level, unit FROM products WHERE active = 1 AND stock_qty <= reorder_level ORDER BY stock_qty ASC LIMIT 8"))
-        recent = rows(con.execute("SELECT id, invoice_no, invoice_date, customer_name, grand_total, paid_amount, balance_amount FROM invoices ORDER BY id DESC LIMIT 8"))
-    return {"today": today, "sales": sales, "stock": stock, "due": due, "low_stock": low, "recent_invoices": recent}
+        def total(sql: str, params: tuple = ()) -> dict[str, Any]:
+            return one(con.execute(sql, params)) or {}
+
+        sale_sql = """SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount, COALESCE(SUM(paid_amount), 0) paid,
+          COALESCE(SUM(balance_amount), 0) credit, COALESCE(SUM(cgst_total + sgst_total + igst_total), 0) tax
+          FROM invoices WHERE invoice_date BETWEEN ? AND ?"""
+        sales = total(sale_sql, (today, today))
+        sales_yesterday = total(sale_sql, (yesterday, yesterday))
+        month = total(sale_sql, (month_start, today))
+        all_sales = total(sale_sql, ("0000-01-01", "9999-12-31"))
+        today_qty = total("""SELECT COALESCE(SUM(ii.quantity), 0) qty FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id
+          WHERE i.invoice_date = ?""", (today,))
+        collected_today = total("SELECT COALESCE(SUM(amount), 0) amount, COUNT(*) count FROM payments WHERE payment_date = ?", (today,))
+        month_tax = total("""SELECT COALESCE(SUM(subtotal), 0) taxable, COALESCE(SUM(cgst_total), 0) cgst, COALESCE(SUM(sgst_total), 0) sgst,
+          COALESCE(SUM(igst_total), 0) igst FROM invoices WHERE invoice_date BETWEEN ? AND ?""", (month_start, today))
+        month_cost = total("""SELECT COALESCE(SUM(ii.taxable_value - ii.quantity * COALESCE(p.purchase_price, 0)), 0) profit,
+          COALESCE(SUM(ii.taxable_value), 0) taxable
+          FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id LEFT JOIN products p ON p.id = ii.product_id
+          WHERE i.invoice_date BETWEEN ? AND ?""", (month_start, today))
+        purchases_month = total("""SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount, COALESCE(SUM(grand_total - paid_amount), 0) unpaid
+          FROM purchases WHERE bill_date BETWEEN ? AND ?""", (month_start, today))
+        purchases_all = total("SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount FROM purchases")
+        payments_month = total("SELECT COUNT(*) count, COALESCE(SUM(amount), 0) amount FROM payments WHERE payment_date BETWEEN ? AND ?", (month_start, today))
+        stock = total("""SELECT COUNT(*) count, COALESCE(SUM(stock_qty * purchase_price), 0) amount, COALESCE(SUM(stock_qty * sale_price), 0) sale_value,
+          COALESCE(SUM(stock_qty > 0), 0) in_stock, COALESCE(SUM(stock_qty <= 0), 0) out_of_stock,
+          COALESCE(SUM(stock_qty > 0 AND stock_qty <= reorder_level), 0) low
+          FROM products WHERE active = 1""")
+        customers = total("""SELECT COUNT(*) count, COALESCE(SUM(outstanding > 0), 0) with_due, COALESCE(SUM(outstanding), 0) due,
+          COALESCE(SUM(credit_limit > 0 AND outstanding > credit_limit), 0) over_limit FROM customers""")
+        due = {"count": customers.get("with_due", 0), "amount": customers.get("due", 0)}
+        low = rows(con.execute("""SELECT id, name, stock_qty, reorder_level, unit FROM products
+          WHERE active = 1 AND stock_qty <= reorder_level ORDER BY stock_qty <= 0 DESC, stock_qty * 1.0 / MAX(reorder_level, 1) ASC LIMIT 8"""))
+        recent = rows(con.execute("""SELECT i.id, i.invoice_no, i.invoice_date, i.customer_name, i.grand_total, i.paid_amount,
+          i.balance_amount, i.payment_mode, i.created_at,
+          (SELECT COUNT(*) FROM invoice_items ii WHERE ii.invoice_id = i.id) AS item_count
+          FROM invoices i ORDER BY i.id DESC LIMIT 12"""))
+        daily = {row["day"]: row for row in rows(con.execute("""SELECT invoice_date day, COUNT(*) count, COALESCE(SUM(grand_total), 0) amount
+          FROM invoices WHERE invoice_date BETWEEN ? AND ? GROUP BY invoice_date""", (trend_start, today)))}
+        trend = []
+        for offset in range(13, -1, -1):
+            day = (current - timedelta(days=offset)).isoformat()
+            trend.append({"day": day, "count": daily.get(day, {}).get("count", 0), "amount": daily.get(day, {}).get("amount", 0)})
+        pay_modes = rows(con.execute("""SELECT payment_mode mode, COUNT(*) count, COALESCE(SUM(grand_total), 0) amount
+          FROM invoices WHERE invoice_date BETWEEN ? AND ? GROUP BY payment_mode ORDER BY amount DESC""", (month_start, today)))
+        top_products = rows(con.execute("""SELECT ii.product_name name, ii.unit unit, SUM(ii.quantity) qty, SUM(ii.line_total) amount
+          FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.invoice_date BETWEEN ? AND ?
+          GROUP BY ii.product_name, ii.unit ORDER BY amount DESC LIMIT 6""", (month_start, today)))
+        top_customers = rows(con.execute("""SELECT customer_name name, COUNT(*) count, SUM(grand_total) amount FROM invoices
+          WHERE invoice_date BETWEEN ? AND ? GROUP BY COALESCE(customer_id, customer_name) ORDER BY amount DESC LIMIT 6""", (month_start, today)))
+        dues = rows(con.execute("""SELECT id, code, name, phone, outstanding, credit_limit FROM customers
+          WHERE outstanding > 0 ORDER BY outstanding DESC LIMIT 6"""))
+        recent_purchases = rows(con.execute("""SELECT id, purchase_no, vendor_name, bill_date, grand_total, paid_amount FROM purchases
+          ORDER BY id DESC LIMIT 5"""))
+        recent_payments = rows(con.execute("""SELECT id, payment_date, customer_name, amount, payment_mode, reference_no FROM payments
+          ORDER BY id DESC LIMIT 5"""))
+        business = total("SELECT business_name, gstin, state, fiscal_year FROM settings WHERE id = 1")
+    return {
+        "today": today, "month_start": month_start, "business": business,
+        "sales": {**sales, "qty": today_qty.get("qty", 0)}, "sales_yesterday": sales_yesterday,
+        "collected_today": collected_today, "month": month, "all_sales": all_sales,
+        "month_tax": month_tax, "month_profit": month_cost,
+        "purchases_month": purchases_month, "purchases_all": purchases_all, "payments_month": payments_month,
+        "stock": stock, "customers": customers, "due": due, "low_stock": low, "recent_invoices": recent,
+        "trend": trend, "pay_modes": pay_modes, "top_products": top_products, "top_customers": top_customers,
+        "dues": dues, "recent_purchases": recent_purchases, "recent_payments": recent_payments,
+    }
 
 
 def list_products(query: str = "") -> list[dict[str, Any]]:
@@ -263,27 +407,45 @@ def list_products(query: str = "") -> list[dict[str, Any]]:
           (name LIKE ? OR barcode LIKE ? OR hsn LIKE ?) ORDER BY name""", (term, term, term)))
 
 
-def save_product(data: dict[str, Any], product_id: int | None = None) -> dict[str, Any]:
-    name = require(data.get("name"), "Product name")
-    fields = {
-        "barcode": str(data.get("barcode") or "").strip() or None, "name": name,
-        "hsn": str(data.get("hsn") or "").strip(), "unit": str(data.get("unit") or "kg").strip(),
-        "stock_qty": money(data.get("stock_qty")), "reorder_level": money(data.get("reorder_level")),
-        "purchase_price": money(data.get("purchase_price")), "sale_price": money(data.get("sale_price")),
-        "cgst_rate": money(data.get("cgst_rate", 2.5)), "sgst_rate": money(data.get("sgst_rate", 2.5)),
-        "igst_rate": money(data.get("igst_rate", 5)), "updated_at": now(),
+def product_fields(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "barcode": str(data.get("barcode") or "").strip() or None,
+        "name": require(data.get("name"), "Product name"),
+        "hsn": str(data.get("hsn") or "").strip(),
+        "unit": str(data.get("unit") or "kg").strip() or "kg",
+        "bag_size": non_negative(data.get("bag_size"), "Bag size"),
+        "stock_qty": non_negative(data.get("stock_qty"), "Stock"),
+        "reorder_level": non_negative(data.get("reorder_level"), "Reorder level"),
+        "purchase_price": non_negative(data.get("purchase_price"), "Purchase price"),
+        "sale_price": non_negative(data.get("sale_price"), "Sale price"),
+        "cgst_rate": non_negative(data.get("cgst_rate", 2.5), "CGST rate"),
+        "sgst_rate": non_negative(data.get("sgst_rate", 2.5), "SGST rate"),
+        "igst_rate": non_negative(data.get("igst_rate", 5), "IGST rate"),
     }
-    with db() as con:
+
+
+def insert_product(con: sqlite3.Connection, fields: dict[str, Any]) -> int:
+    if fields["barcode"] and con.execute("SELECT 1 FROM products WHERE barcode = ?", (fields["barcode"],)).fetchone():
+        raise ValueError(f"Barcode {fields['barcode']} is already used by another product")
+    stamp = now()
+    columns = [*fields.keys(), "created_at", "updated_at"]
+    con.execute(f"INSERT INTO products ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})", (*fields.values(), stamp, stamp))
+    return int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+
+def save_product(data: dict[str, Any], product_id: int | None = None) -> dict[str, Any]:
+    fields = product_fields(data)
+    with db(write=True) as con:
         if product_id:
-            found = one(con.execute("SELECT id FROM products WHERE id = ?", (product_id,)))
-            if not found:
+            if not con.execute("SELECT 1 FROM products WHERE id = ?", (product_id,)).fetchone():
                 raise ValueError("Product not found")
+            if fields["barcode"] and con.execute("SELECT 1 FROM products WHERE barcode = ? AND id <> ?", (fields["barcode"], product_id)).fetchone():
+                raise ValueError(f"Barcode {fields['barcode']} is already used by another product")
+            fields["updated_at"] = now()
             con.execute("UPDATE products SET " + ", ".join(f"{key} = ?" for key in fields) + " WHERE id = ?", (*fields.values(), product_id))
         else:
-            con.execute("INSERT INTO products (barcode,name,hsn,unit,stock_qty,reorder_level,purchase_price,sale_price,cgst_rate,sgst_rate,igst_rate,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (*fields.values(), now()))
-            product_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
-        result = one(con.execute("SELECT * FROM products WHERE id = ?", (product_id,)))
-    return result or {}
+            product_id = insert_product(con, fields)
+        return one(con.execute("SELECT * FROM products WHERE id = ?", (product_id,))) or {}
 
 
 def list_customers(query: str = "") -> list[dict[str, Any]]:
@@ -295,12 +457,14 @@ def list_customers(query: str = "") -> list[dict[str, Any]]:
 def save_customer(data: dict[str, Any], customer_id: int | None = None) -> dict[str, Any]:
     name = require(data.get("name"), "Customer name")
     fields = {
-        "name": name, "phone": str(data.get("phone") or "").strip(), "gstin": str(data.get("gstin") or "").upper().strip(),
+        "name": name, "phone": str(data.get("phone") or "").strip(), "gstin": gstin(data.get("gstin")),
         "address": str(data.get("address") or "").strip(), "state": str(data.get("state") or "").strip(),
-        "credit_limit": money(data.get("credit_limit")),
+        "credit_limit": non_negative(data.get("credit_limit"), "Credit limit"),
     }
-    with db() as con:
+    with db(write=True) as con:
         if customer_id:
+            if not con.execute("SELECT 1 FROM customers WHERE id = ?", (customer_id,)).fetchone():
+                raise ValueError("Customer not found")
             con.execute("UPDATE customers SET " + ", ".join(f"{key} = ?" for key in fields) + " WHERE id = ?", (*fields.values(), customer_id))
         else:
             con.execute("INSERT INTO customers (code,name,phone,gstin,address,state,credit_limit,created_at) VALUES (?,?,?,?,?,?,?,?)", (customer_code(con), *fields.values(), now()))
@@ -309,12 +473,13 @@ def save_customer(data: dict[str, Any], customer_id: int | None = None) -> dict[
     return result or {}
 
 
-def quote_line(product: dict[str, Any], quantity: Any, inter_state: bool, discount_percent: Any = 0, description: str = "") -> dict[str, Any]:
-    qty = money(quantity)
+def quote_line(product: dict[str, Any], quantity: Any, inter_state: bool, discount_percent: Any = 0, description: str = "", rate: Any = None) -> dict[str, Any]:
+    qty = money(quantity, "Quantity")
     if qty <= 0:
         raise ValueError(f"Quantity for {product['name']} must be greater than zero")
-    disc_pct = min(max(money(discount_percent), 0.0), 100.0)
-    unit_price = money(product["sale_price"])
+    disc_pct = min(max(money(discount_percent, "Discount"), 0.0), 100.0)
+    # The cashier may change the selling rate on the bill (daily rice prices).
+    unit_price = money(product["sale_price"]) if rate is None or str(rate).strip() == "" else non_negative(rate, f"Rate for {product['name']}")
     gross = money(qty * unit_price)
     disc_amount = money(gross * disc_pct / 100)
     taxable = money(gross - disc_amount)
@@ -338,13 +503,17 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
     sale_lines = data.get("items") or []
     if not sale_lines:
         raise ValueError("Add at least one item to the bill")
-    customer_id = data.get("customer_id")
+    customer_id = int(data.get("customer_id") or 0) or None
     inter_state = bool(data.get("is_interstate"))
-    paid = money(data.get("paid_amount"))
+    payment_mode = str(data.get("payment_mode") or "Cash").strip() or "Cash"
+    raw_paid = data.get("paid_amount")
+    # A blank "paid" field means the bill is settled in full, except on credit.
+    paid_in_full = raw_paid is None or str(raw_paid).strip() == ""
+    paid = 0.0 if paid_in_full else non_negative(raw_paid, "Paid amount")
     invoice_date = str(data.get("invoice_date") or india_now().date().isoformat())
-    shipping_charge = max(money(data.get("shipping_charge")), 0.0)
-    shipping_gst_rate = min(max(money(data.get("shipping_gst_rate")), 0.0), 100.0)
-    with db() as con:
+    shipping_charge = non_negative(data.get("shipping_charge"), "Shipping charge")
+    shipping_gst_rate = min(non_negative(data.get("shipping_gst_rate"), "Shipping GST rate"), 100.0)
+    with db(write=True) as con:
         customer: dict[str, Any] | None = None
         if customer_id:
             customer = one(con.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)))
@@ -352,7 +521,7 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("Customer not found")
         customer_name = str(data.get("customer_name") or (customer or {}).get("name") or "Cash Customer").strip()
         customer_phone = str(data.get("customer_phone") or (customer or {}).get("phone") or "").strip()
-        customer_gstin = str(data.get("customer_gstin") or (customer or {}).get("gstin") or "").upper().strip()
+        customer_gstin = gstin(data.get("customer_gstin") or (customer or {}).get("gstin") or "")
         customer_address = str(data.get("customer_address") or (customer or {}).get("address") or "").strip()
         customer_state = str(data.get("customer_state") or (customer or {}).get("state") or "").strip()
 
@@ -398,13 +567,15 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
             elif settings.get("state"):
                 place_of_supply = f"{settings['state']} ({settings['state_code']})" if settings.get("state_code") else str(settings["state"])
         lines: list[dict[str, Any]] = []
+        requested: dict[int, float] = {}
         for incoming in sale_lines:
             product = one(con.execute("SELECT * FROM products WHERE id = ? AND active = 1", (incoming.get("product_id"),)))
             if not product:
                 raise ValueError("A product in this bill no longer exists")
-            if money(product["stock_qty"]) < money(incoming.get("quantity")):
-                raise ValueError(f"Insufficient stock for {product['name']} (available {product['stock_qty']} {product['unit']})")
-            lines.append(quote_line(product, incoming.get("quantity"), inter_state, incoming.get("discount_percent", 0), str(incoming.get("description") or "")))
+            requested[product["id"]] = money(requested.get(product["id"], 0) + money(incoming.get("quantity"), "Quantity"))
+            if money(product["stock_qty"]) < requested[product["id"]]:
+                raise ValueError(f"Insufficient stock for {product['name']} (available {product['stock_qty']:g} {product['unit']})")
+            lines.append(quote_line(product, incoming.get("quantity"), inter_state, incoming.get("discount_percent", 0), str(incoming.get("description") or ""), incoming.get("unit_price")))
         items_gross = money(sum(line["quantity"] * line["unit_price"] for line in lines))
         gross_total = money(items_gross + shipping_charge)
         discount_total = money(sum(line["discount_amount"] for line in lines))
@@ -419,9 +590,18 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
         pre_round = subtotal + cgst_total + sgst_total + igst_total
         grand_total = money(Decimal(str(pre_round)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
         round_off = money(grand_total - pre_round)
+        if paid_in_full:
+            paid = 0.0 if payment_mode == "Credit" else grand_total
         if paid > grand_total:
             raise ValueError("Paid amount cannot be greater than the invoice total")
         balance = money(grand_total - paid)
+        if balance > 0:
+            if not customer_id:
+                raise ValueError("A credit or part-paid bill needs a named customer saved to the directory")
+            account = one(con.execute("SELECT name, outstanding, credit_limit FROM customers WHERE id = ?", (customer_id,))) or {}
+            limit = money(account.get("credit_limit"))
+            if limit > 0 and money(account.get("outstanding")) + balance > limit:
+                raise ValueError(f"Credit limit exceeded for {account.get('name')}: limit {limit:,.2f}, outstanding {money(account.get('outstanding')):,.2f}")
         invoice_no = next_number(con, "invoices", "invoice_no", settings["invoice_prefix"])
         con.execute("""INSERT INTO invoices (
             invoice_no,invoice_date,due_date,po_number,po_date,customer_id,customer_name,customer_phone,
@@ -440,7 +620,7 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
             str(data.get("shipping_method") or "").strip(), int(inter_state),
             gross_total, discount_total, shipping_charge, shipping_gst_rate, shipping_tax,
             subtotal, cgst_total, sgst_total, igst_total, round_off, grand_total, paid, balance,
-            str(data.get("payment_mode") or "Cash"), str(data.get("notes") or ""), now(),
+            payment_mode, str(data.get("notes") or ""), now(),
         ))
         invoice_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         for line in lines:
@@ -458,7 +638,7 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
         if customer_id and balance:
             con.execute("UPDATE customers SET outstanding = outstanding + ? WHERE id = ?", (balance, customer_id))
         if paid:
-            con.execute("INSERT INTO payments (payment_date,customer_id,customer_name,invoice_id,amount,payment_mode,reference_no,notes,created_at) VALUES (?,?,?,?,?,?,?,?,?)", (invoice_date, customer_id, customer_name, invoice_id, paid, str(data.get("payment_mode") or "Cash"), str(data.get("reference_no") or ""), "Bill payment", now()))
+            con.execute("INSERT INTO payments (payment_date,customer_id,customer_name,invoice_id,amount,payment_mode,reference_no,notes,created_at) VALUES (?,?,?,?,?,?,?,?,?)", (invoice_date, customer_id, customer_name, invoice_id, paid, payment_mode, str(data.get("reference_no") or ""), "Bill payment", now()))
         result = invoice_detail(con, invoice_id)
     return result
 
@@ -487,14 +667,19 @@ def create_purchase(data: dict[str, Any]) -> dict[str, Any]:
     entries = data.get("items") or []
     if not entries:
         raise ValueError("Add at least one purchase item")
-    with db() as con:
+    vendor_name = require(data.get("vendor_name"), "Vendor name")
+    vendor_gstin = gstin(data.get("vendor_gstin"))
+    paid_amount = non_negative(data.get("paid_amount"), "Paid amount")
+    with db(write=True) as con:
         resolved = []
         for raw in entries:
             product_id = raw.get("product_id")
             product = one(con.execute("SELECT * FROM products WHERE id = ?", (product_id,))) if product_id else None
             if not product:
-                product = save_product({"name": raw.get("product_name"), "barcode": raw.get("barcode"), "hsn": raw.get("hsn"), "unit": raw.get("unit", "kg"), "purchase_price": raw.get("unit_price"), "sale_price": raw.get("sale_price", raw.get("unit_price")), "stock_qty": 0, "cgst_rate": raw.get("gst_rate", 0) / 2, "sgst_rate": raw.get("gst_rate", 0) / 2, "igst_rate": raw.get("gst_rate", 0)})
-            qty, price, rate = money(raw.get("quantity")), money(raw.get("unit_price")), money(raw.get("gst_rate"))
+                rate = non_negative(raw.get("gst_rate"), "GST rate")
+                new_id = insert_product(con, product_fields({"name": raw.get("product_name"), "barcode": raw.get("barcode"), "hsn": raw.get("hsn"), "unit": raw.get("unit", "kg"), "purchase_price": raw.get("unit_price"), "sale_price": raw.get("sale_price", raw.get("unit_price")), "stock_qty": 0, "cgst_rate": rate / 2, "sgst_rate": rate / 2, "igst_rate": rate}))
+                product = one(con.execute("SELECT * FROM products WHERE id = ?", (new_id,))) or {}
+            qty, price, rate = money(raw.get("quantity"), "Quantity"), non_negative(raw.get("unit_price"), "Purchase rate"), non_negative(raw.get("gst_rate"), "GST rate")
             if qty <= 0:
                 raise ValueError("Purchase quantity must be greater than zero")
             taxable = money(qty * price)
@@ -503,7 +688,7 @@ def create_purchase(data: dict[str, Any]) -> dict[str, Any]:
         total = money(sum(item["line_total"] for item in resolved))
         settings = one(con.execute("SELECT invoice_prefix FROM settings WHERE id = 1")) or {"invoice_prefix": "RRM"}
         purchase_no = next_number(con, "purchases", "purchase_no", f"{settings['invoice_prefix']}P")
-        con.execute("INSERT INTO purchases (purchase_no,vendor_name,vendor_gstin,bill_date,subtotal,tax_total,grand_total,paid_amount,notes,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)", (purchase_no, require(data.get("vendor_name"), "Vendor name"), str(data.get("vendor_gstin") or "").upper(), str(data.get("bill_date") or india_now().date().isoformat()), subtotal, money(total - subtotal), total, money(data.get("paid_amount")), str(data.get("notes") or ""), now()))
+        con.execute("INSERT INTO purchases (purchase_no,vendor_name,vendor_gstin,bill_date,subtotal,tax_total,grand_total,paid_amount,notes,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)", (purchase_no, vendor_name, vendor_gstin, str(data.get("bill_date") or india_now().date().isoformat()), subtotal, money(total - subtotal), total, paid_amount, str(data.get("notes") or ""), now()))
         purchase_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         for item in resolved:
             product = item["product"]
@@ -520,10 +705,12 @@ def list_purchases() -> list[dict[str, Any]]:
 
 def create_payment(data: dict[str, Any]) -> dict[str, Any]:
     customer_id = int(data.get("customer_id") or 0)
-    amount = money(data.get("amount"))
+    if not customer_id:
+        raise ValueError("Select a customer")
+    amount = money(data.get("amount"), "Payment amount")
     if amount <= 0:
         raise ValueError("Payment amount must be greater than zero")
-    with db() as con:
+    with db(write=True) as con:
         customer = one(con.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)))
         if not customer:
             raise ValueError("Customer not found")
@@ -565,16 +752,16 @@ def removable_drives() -> list[dict[str, str]]:
             vol = Path("/Volumes")
             if vol.exists():
                 try:
-                    paths = [str(path) for path in vol.iterdir()]
+                    # Skip the system disk, which appears as a link to "/".
+                    paths = [str(path) for path in vol.iterdir() if path.is_dir() and path.resolve() != Path("/")]
                 except (PermissionError, OSError):
                     paths = []
         else:
-            media = Path("/media")
-            if media.exists():
+            for base in (Path("/media"), Path("/run/media")):
                 try:
-                    paths = [str(path) for path in media.glob("*/**") if path.is_dir()]
+                    paths += [str(path) for path in base.glob("*/*") if path.is_dir()]
                 except (PermissionError, OSError):
-                    paths = []
+                    continue
     except Exception:
         paths = []
     result = []
@@ -586,6 +773,19 @@ def removable_drives() -> list[dict[str, str]]:
         except (PermissionError, OSError):
             continue
     return result
+
+
+def installed_printers() -> list[str]:
+    """Names of printers installed on this computer (for the Settings page)."""
+    if sys.platform == "win32":
+        command = ["powershell", "-NoProfile", "-Command", "Get-Printer | Select-Object -ExpandProperty Name"]
+    else:
+        command = ["lpstat", "-e"]
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=8, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({line.strip() for line in completed.stdout.splitlines() if line.strip()})
 
 
 def key_from_password(password: str, salt: bytes) -> bytes:
@@ -607,8 +807,12 @@ def create_backup(data: dict[str, Any]) -> dict[str, Any]:
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp:
         temp_path = Path(temp.name)
     try:
-        with db() as source, sqlite3.connect(temp_path) as destination:
-            source.backup(destination)
+        with db() as source:
+            destination = sqlite3.connect(temp_path)
+            try:
+                source.backup(destination)
+            finally:
+                destination.close()
         payload = {"app": "Rajamani Rice Mill POS", "format": 2, "created_at": now(), "database": base64.b64encode(temp_path.read_bytes()).decode("ascii")}
         encrypted = Fernet(key_from_password(password, salt)).encrypt(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         target.write_bytes(MAGIC + salt + encrypted)
@@ -636,32 +840,332 @@ def restore_backup(data: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Backup database validation failed")
     except (InvalidToken, KeyError, json.JSONDecodeError, ValueError) as error:
         raise ValueError("Could not open backup. Check the backup password.") from error
-    safety_copy = DB_PATH.with_suffix(f".before-restore-{india_now().strftime('%Y%m%d-%H%M%S')}.db")
-    if DB_PATH.exists():
-        shutil.copy2(DB_PATH, safety_copy)
-    DB_PATH.write_bytes(database)
-    return {"restored": str(backup_file), "safety_copy": str(safety_copy) if safety_copy.exists() else None}
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp:
+        temp.write(database)
+        incoming_path = Path(temp.name)
+    safety_copy = DB_PATH.with_name(f"rajamani_pos.before-restore-{india_now().strftime('%Y%m%d-%H%M%S')}.db")
+    try:
+        incoming = sqlite3.connect(incoming_path)
+        try:
+            if incoming.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("Backup database failed its integrity check")
+            if not incoming.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'invoices'").fetchone():
+                raise ValueError("Backup does not contain POS data")
+            # Use SQLite's online backup API in both directions so the live
+            # WAL database is never overwritten file-by-file.
+            with db() as live:
+                copy = sqlite3.connect(safety_copy)
+                try:
+                    live.backup(copy)
+                finally:
+                    copy.close()
+                incoming.backup(live)
+        finally:
+            incoming.close()
+    finally:
+        incoming_path.unlink(missing_ok=True)
+    initialise()
+    return {"restored": str(backup_file), "safety_copy": str(safety_copy)}
+
+
+# ---------- license ----------
+# Licenses are created by licensor/licensor.py (not shipped). The POS holds only
+# the public key, so it can verify a license file but never create one.
+LICENSE_PRODUCT = "rajamani-pos"
+LICENSE_PUBLIC_KEY = b"""-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnMYzmTJBlUQMiXkBtybOqfZ3PS52
+yhm8nh2K7G+Sr0R/pFuK40zW/N+3i+SuMlp2kxJa6INfBune1mH6pfGHDQ==
+-----END PUBLIC KEY-----
+"""
+LICENSE_PATH = DATA_DIR / "license.lic"
+LICENSE_SEEN_PATH = DATA_DIR / "license.seen"  # latest GMT time the app ran; catches clock roll-back when offline
+OPEN_ROUTES = {"/health", "/license"}
+_license: dict[str, Any] | None = None  # verified payload of the installed license
+
+# ---------- clock check (all license times are GMT/UTC) ----------
+# A background thread fetches the real GMT time from the internet. The POS
+# refuses to work while the computer clock differs from it by more than
+# CLOCK_TOLERANCE. With no internet, the computer clock is used but may not go
+# back before the last time the app ran.
+CLOCK_TOLERANCE = timedelta(minutes=5)
+NTP_SERVERS = ("time.google.com", "time.cloudflare.com", "pool.ntp.org")
+_internet_time: tuple[datetime, float] | None = None  # (GMT time from internet, time.monotonic() when fetched)
+_recheck_clock = threading.Event()
+
+
+def fetch_internet_gmt() -> datetime | None:
+    for host in NTP_SERVERS:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(2)
+                sock.sendto(b"\x1b" + 47 * b"\0", (host, 123))
+                reply = sock.recv(48)
+            if len(reply) == 48:
+                return datetime.fromtimestamp(struct.unpack("!I", reply[40:44])[0] - 2208988800, timezone.utc)
+        except OSError:
+            continue
+    try:  # networks that block NTP usually still allow HTTPS
+        with urllib.request.urlopen(urllib.request.Request("https://www.google.com", method="HEAD"), timeout=4) as response:
+            return parsedate_to_datetime(response.headers["Date"]).astimezone(timezone.utc)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def clock_monitor() -> None:
+    global _internet_time
+    while True:
+        fetched = fetch_internet_gmt()
+        if fetched:
+            _internet_time = (fetched, time.monotonic())
+        _recheck_clock.wait(600 if fetched else 60)
+        _recheck_clock.clear()
+
+
+def last_seen() -> datetime | None:
+    text = LICENSE_SEEN_PATH.read_text().strip() if LICENSE_SEEN_PATH.exists() else ""
+    if not text:
+        return None
+    seen = datetime.fromisoformat(text)
+    return seen if seen.tzinfo else seen.replace(tzinfo=timezone.utc)
+
+
+def gmt_now() -> tuple[datetime, str]:
+    """Return (trusted GMT now, problem with the computer clock or "")."""
+    device = datetime.now(timezone.utc)
+    if _internet_time:
+        fetched, at = _internet_time
+        real = fetched + timedelta(seconds=time.monotonic() - at)
+        if abs(device - real) > CLOCK_TOLERANCE:
+            _recheck_clock.set()  # re-sync in case the computer was asleep; "Try again" picks it up
+            return real, (f"The computer date/time is wrong. Correct GMT time is {real:%d %b %Y %H:%M}. "
+                          "Turn on 'Set time automatically' in Windows date & time settings, then try again.")
+        return real, ""
+    seen = last_seen()
+    if seen and device < seen - CLOCK_TOLERANCE:
+        return device, f"The computer date/time ({device:%d %b %Y %H:%M} GMT) is earlier than the last use. Correct the date and time."
+    return device, ""
+
+
+def b64decode(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+# ECDSA P-256 / SHA-256 signature check in plain Python, so the POS needs no
+# extra package to read a license. Only verification lives here; signing needs
+# the private key, which stays with licensor/licensor.py.
+EC_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+EC_A = EC_P - 3
+EC_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+EC_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+EC_G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+        0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+Point = tuple[int, int] | None
+
+
+def ec_add(p1: Point, p2: Point) -> Point:
+    if p1 is None: return p2
+    if p2 is None: return p1
+    (x1, y1), (x2, y2) = p1, p2
+    if x1 == x2 and (y1 + y2) % EC_P == 0:
+        return None
+    if p1 == p2:
+        slope = (3 * x1 * x1 + EC_A) * pow(2 * y1, -1, EC_P) % EC_P
+    else:
+        slope = (y2 - y1) * pow(x2 - x1, -1, EC_P) % EC_P
+    x3 = (slope * slope - x1 - x2) % EC_P
+    return x3, (slope * (x1 - x3) - y1) % EC_P
+
+
+def ec_multiply(k: int, point: Point) -> Point:
+    result: Point = None
+    while k:
+        if k & 1:
+            result = ec_add(result, point)
+        point = ec_add(point, point)
+        k >>= 1
+    return result
+
+
+def pem_public_point(pem: bytes) -> tuple[int, int]:
+    der = base64.b64decode(b"".join(line for line in pem.split(b"\n") if line and not line.startswith(b"-----")))
+    if len(der) != 91 or der[-65] != 4:
+        raise ValueError("LICENSE_PUBLIC_KEY must be an uncompressed P-256 public key")
+    x, y = int.from_bytes(der[-64:-32], "big"), int.from_bytes(der[-32:], "big")
+    if (y * y - x * x * x - EC_A * x - EC_B) % EC_P:
+        raise ValueError("LICENSE_PUBLIC_KEY is not on the P-256 curve")
+    return x, y
+
+
+def der_signature(signature: bytes) -> tuple[int, int]:
+    """Read the DER SEQUENCE { INTEGER r, INTEGER s } that the licensor writes."""
+    if len(signature) < 8 or signature[0] != 0x30 or signature[1] != len(signature) - 2:
+        raise ValueError("bad signature")
+    values, index = [], 2
+    for _ in range(2):
+        if signature[index] != 0x02:
+            raise ValueError("bad signature")
+        length = signature[index + 1]
+        values.append(int.from_bytes(signature[index + 2:index + 2 + length], "big"))
+        index += 2 + length
+    if index != len(signature):
+        raise ValueError("bad signature")
+    return values[0], values[1]
+
+
+def ecdsa_sha256_valid(public: tuple[int, int], message: bytes, signature: bytes) -> bool:
+    r, s = der_signature(signature)
+    if not (1 <= r < EC_N and 1 <= s < EC_N):
+        return False
+    e = int.from_bytes(hashlib.sha256(message).digest(), "big")
+    w = pow(s, -1, EC_N)
+    point = ec_add(ec_multiply(e * w % EC_N, EC_G), ec_multiply(r * w % EC_N, public))
+    return point is not None and point[0] % EC_N == r
+
+
+LICENSE_PUBLIC_POINT = pem_public_point(LICENSE_PUBLIC_KEY)
+
+
+def verify_license(text: str) -> dict[str, Any]:
+    try:
+        body, signature = text.strip().split(".")
+        payload_bytes = b64decode(body)
+        if not ecdsa_sha256_valid(LICENSE_PUBLIC_POINT, payload_bytes, b64decode(signature)):
+            raise ValueError("signature mismatch")
+        payload = json.loads(payload_bytes)
+        date.fromisoformat(payload["expires"])
+    except (ValueError, KeyError, TypeError, IndexError, binascii.Error) as error:
+        raise ValueError("This is not a valid license file") from error
+    if payload.get("product") != LICENSE_PRODUCT:
+        raise ValueError("This license is for a different product")
+    return payload
+
+
+def license_state(payload: dict[str, Any]) -> dict[str, Any]:
+    now_gmt, clock_problem = gmt_now()
+    info = {"customer": payload["customer"], "expires": payload["expires"], "clock_verified": _internet_time is not None}
+    if clock_problem:
+        return {**info, "valid": False, "reason": clock_problem}
+    seen = last_seen()
+    if not seen or now_gmt - seen > timedelta(hours=1) or (info["clock_verified"] and seen > now_gmt):
+        LICENSE_SEEN_PATH.write_text(now_gmt.isoformat(timespec="seconds"))
+    today = now_gmt.date()
+    expires = date.fromisoformat(payload["expires"])
+    if today > expires:
+        return {**info, "valid": False, "reason": f"The license expired on {payload['expires']} (GMT). Upload a renewed license file."}
+    return {**info, "valid": True, "days_left": (expires - today).days}
+
+
+@functools.lru_cache(maxsize=1)
+def machine_id() -> str:
+    """A stable identifier of this computer (Windows MachineGuid)."""
+    try:
+        if sys.platform == "win32":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                return str(winreg.QueryValueEx(key, "MachineGuid")[0])
+        if sys.platform == "darwin":
+            output = subprocess.run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True, text=True, timeout=5).stdout
+            match = re.search(r'"IOPlatformUUID" = "([^"]+)"', output)
+            if match:
+                return match.group(1)
+        return Path("/etc/machine-id").read_text().strip()
+    except (OSError, subprocess.SubprocessError):
+        return str(uuid.getnode())
+
+
+def license_binding(payload: dict[str, Any]) -> str:
+    """Ties an installed license to this computer, so copying the data folder to another PC does not carry it."""
+    return hashlib.sha256(f"{LICENSE_PRODUCT}|{payload.get('id', '')}|{machine_id()}".encode()).hexdigest()
+
+
+def license_status() -> dict[str, Any]:
+    global _license
+    if _license is None:
+        if not LICENSE_PATH.exists():
+            return {"valid": False, "reason": "No license installed. Upload the license file to activate the POS."}
+        lines = LICENSE_PATH.read_text(encoding="ascii", errors="replace").split()
+        try:
+            payload = verify_license(lines[0] if lines else "")
+        except ValueError as error:
+            return {"valid": False, "reason": f"{error}. Upload a valid license file."}
+        if len(lines) < 2 or lines[1] != license_binding(payload):
+            return {"valid": False, "reason": "This license is locked to another computer. Upload a new license file."}
+        _license = payload
+    return license_state(_license)
+
+
+def install_license(data: dict[str, Any]) -> dict[str, Any]:
+    """Install a license, lock it to this computer and, when given a file path,
+    delete that file so the same file cannot be installed again."""
+    global _license
+    source = Path(str(data["path"])) if data.get("path") else None
+    if source:
+        if source.suffix.lower() != ".lic" or not source.is_file():
+            raise ValueError("Select a .lic license file")
+        text = source.read_text(encoding="ascii", errors="replace")
+    else:
+        text = require(data.get("content"), "License file")
+    payload = verify_license(text)
+    status = license_state(payload)
+    if not status["valid"]:
+        raise ValueError(status["reason"])  # keep the current license untouched
+    LICENSE_PATH.write_text(f"{text.strip()}\n{license_binding(payload)}\n", encoding="ascii")
+    _license = payload
+    if source:
+        try:
+            source.unlink()
+            status["file_removed"] = True
+        except OSError:
+            status["file_removed"] = False
+    return status
 
 
 HandlerFn = Callable[[dict[str, list[str]], dict[str, Any]], Any]
 
 
 class API(BaseHTTPRequestHandler):
-    server_version = "RajamaniPOS/0.1"
+    server_version = "RajamaniPOS/1.0"
+    protocol_version = "HTTP/1.1"  # keep-alive: the UI reuses one connection
 
     def log_message(self, _: str, *__: Any) -> None:
         return
 
     def respond(self, data: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
-        body = json.dumps(data, default=str).encode("utf-8")
+        body = b"" if status == HTTPStatus.NO_CONTENT else json.dumps(data, default=str).encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        if body:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         # Tauri uses a tauri:// origin in production; the server is loopback-only.
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.wfile.write(body)
+
+    def fail(self, error: Exception) -> None:
+        if isinstance(error, LookupError):
+            self.respond({"error": str(error)}, HTTPStatus.NOT_FOUND)
+        elif isinstance(error, sqlite3.IntegrityError):
+            self.respond({"error": "This record conflicts with existing data (duplicate value)"}, HTTPStatus.BAD_REQUEST)
+        elif isinstance(error, sqlite3.OperationalError) and "locked" in str(error):
+            self.respond({"error": "The database is busy. Please try again."}, HTTPStatus.SERVICE_UNAVAILABLE)
+        elif isinstance(error, (ValueError, sqlite3.Error)):
+            self.respond({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+        else:
+            sys.stderr.write(f"Unexpected error: {error!r}\n")
+            self.respond({"error": f"Unexpected error: {error}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def licensed(self, route: str) -> bool:
+        if route in OPEN_ROUTES:
+            return True
+        status = license_status()
+        if not status["valid"]:
+            self.respond({"error": status["reason"], "license": True}, HTTPStatus.FORBIDDEN)
+        return bool(status["valid"])
 
     def do_OPTIONS(self) -> None:
         self.respond({}, HTTPStatus.NO_CONTENT)
@@ -671,7 +1175,9 @@ class API(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         try:
             route = parsed.path
+            if not self.licensed(route): return
             if route == "/health": result = {"ok": True, "data_directory": str(DATA_DIR)}
+            elif route == "/license": result = license_status()
             elif route == "/dashboard": result = dashboard()
             elif route == "/products": result = list_products((query.get("q") or [""])[0])
             elif route == "/customers": result = list_customers((query.get("q") or [""])[0])
@@ -683,21 +1189,20 @@ class API(BaseHTTPRequestHandler):
             elif route == "/reports": result = reports(query)
             elif route == "/settings": result = get_settings()
             elif route == "/backup/drives": result = removable_drives()
+            elif route == "/printers": result = installed_printers()
             else: raise LookupError("Route not found")
             self.respond(result)
-        except LookupError as error:
-            self.respond({"error": str(error)}, HTTPStatus.NOT_FOUND)
-        except (ValueError, sqlite3.Error) as error:
-            self.respond({"error": str(error)}, HTTPStatus.BAD_REQUEST)
-        except Exception as error:  # pragma: no cover - unexpected errors are not shown to users
-            self.respond({"error": f"Unexpected error: {error}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except Exception as error:
+            self.fail(error)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         try:
             data = payload_text(self)
             route = parsed.path
-            if route == "/products": result = save_product(data)
+            if not self.licensed(route): return
+            if route == "/license": result = install_license(data)
+            elif route == "/products": result = save_product(data)
             elif route.startswith("/products/"): result = save_product(data, int(route.rsplit("/", 1)[1]))
             elif route == "/customers": result = save_customer(data)
             elif route.startswith("/customers/"): result = save_customer(data, int(route.rsplit("/", 1)[1]))
@@ -709,15 +1214,19 @@ class API(BaseHTTPRequestHandler):
             elif route == "/backup/restore": result = restore_backup(data)
             else: raise LookupError("Route not found")
             self.respond(result, HTTPStatus.CREATED)
-        except LookupError as error:
-            self.respond({"error": str(error)}, HTTPStatus.NOT_FOUND)
-        except (ValueError, sqlite3.Error) as error:
-            self.respond({"error": str(error)}, HTTPStatus.BAD_REQUEST)
-        except Exception as error:  # pragma: no cover
-            self.respond({"error": f"Unexpected error: {error}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except Exception as error:
+            self.fail(error)
 
 
 if __name__ == "__main__":
     initialise()
+    threading.Thread(target=clock_monitor, name="clock-monitor", daemon=True).start()
     print(f"{APP_NAME} local service listening on http://127.0.0.1:{PORT}")
-    ThreadingHTTPServer(("127.0.0.1", PORT), API).serve_forever()
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), API)
+    server.daemon_threads = True
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()

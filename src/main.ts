@@ -1,489 +1,1529 @@
 import "./styles.css";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 
 type RecordData = Record<string, unknown>;
-type Product = RecordData & { id: number; name: string; barcode: string; unit: string; stock_qty: number; sale_price: number; purchase_price: number; hsn: string; cgst_rate: number; sgst_rate: number; igst_rate: number; reorder_level: number };
+type Product = RecordData & { id: number; name: string; barcode: string; unit: string; bag_size?: number; stock_qty: number; sale_price: number; purchase_price: number; hsn: string; cgst_rate: number; sgst_rate: number; igst_rate: number; reorder_level: number };
 type Customer = RecordData & { id: number; name: string; code: string; phone: string; gstin: string; state: string; address: string; outstanding: number; credit_limit: number };
 type InvoiceItem = RecordData & { product_name: string; description?: string; hsn: string; quantity: number; unit: string; unit_price: number; discount_percent?: number; discount_amount?: number; taxable_value: number; cgst_rate?: number; cgst_amount: number; sgst_rate?: number; sgst_amount: number; igst_rate?: number; igst_amount: number; line_total: number };
 type Invoice = RecordData & { id: number; invoice_no: string; invoice_date: string; due_date?: string; po_number?: string; po_date?: string; customer_name: string; customer_phone: string; customer_gstin: string; customer_address: string; customer_state?: string; contact_person?: string; place_of_supply?: string; waybill_no?: string; lr_no?: string; delivery_note?: string; vehicle_no?: string; shipping_method?: string; is_interstate?: number | boolean; gross_total?: number; discount_total?: number; shipping_charge?: number; shipping_gst_rate?: number; shipping_tax?: number; subtotal: number; cgst_total: number; sgst_total: number; igst_total: number; round_off: number; grand_total: number; paid_amount: number; balance_amount: number; payment_mode: string; notes?: string; business: RecordData; items: InvoiceItem[] };
-type CartItem = { product: Product; quantity: number; discountPercent: number; description: string };
+type CartItem = { product: Product; quantity: number; discountPercent: number; description: string; rateOverride?: number; showNote?: boolean; autoDesc?: boolean };
+type PurchaseLine = { product: Product; quantity: number; unit_price: number; gst_rate: number };
 type Page = "dashboard" | "billing" | "purchase" | "stock" | "customers" | "payments" | "reports" | "backup" | "settings";
+type Tone = "success" | "error" | "info";
 
 const API = "http://127.0.0.1:8765";
 const app = document.querySelector<HTMLDivElement>("#app")!;
+
+// ---------- formatting (formatters are created once; Intl construction is slow) ----------
+const istDateParts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" });
+const headerDate = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", weekday: "short", day: "2-digit", month: "short", year: "numeric" });
+const inrFormat = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 });
+const numberFormat = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 });
+const moneyFormats = new Map<string, Intl.NumberFormat>();
+
 const today = () => {
-  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const parts = istDateParts.formatToParts(new Date());
   const part = (type: string) => parts.find(item => item.type === type)?.value || "";
   return `${part("year")}-${part("month")}-${part("day")}`;
 };
 const monthStart = () => `${today().slice(0, 8)}01`;
-const n = (value: unknown) => Number(value || 0);
-const rupees = (value: unknown) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format(n(value));
-const number = (value: unknown) => new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(n(value));
-const moneyFmt = (value: unknown, minDecimals = 2, maxDecimals = 2) => new Intl.NumberFormat("en-IN", { minimumFractionDigits: minDecimals, maximumFractionDigits: maxDecimals }).format(n(value));
+const n = (value: unknown) => { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : 0; };
+const round2 = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
+const rupees = (value: unknown) => inrFormat.format(n(value));
+const number = (value: unknown) => numberFormat.format(n(value));
+const moneyFmt = (value: unknown, minDecimals = 2, maxDecimals = 2) => {
+  const key = `${minDecimals}:${maxDecimals}`;
+  let format = moneyFormats.get(key);
+  if (!format) { format = new Intl.NumberFormat("en-IN", { minimumFractionDigits: minDecimals, maximumFractionDigits: maxDecimals }); moneyFormats.set(key, format); }
+  return format.format(n(value));
+};
 const escape = (value: unknown) => String(value ?? "").replace(/[&<>'"]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[char]!);
-const input = <T extends HTMLElement>(id: string) => document.querySelector<T>(`#${id}`)!;
+const errorText = (error: unknown, fallback: string) => error instanceof Error && error.message ? error.message : fallback;
+const field = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector);
 
-const state: {
-  page: Page;
-  products: Product[];
-  customers: Customer[];
-  cart: CartItem[];
-  billingQuery: string;
-  billingInterstate: boolean;
-  billingCustomerId: string;
-  billingCustomerName: string;
-  billingCustomerPhone: string;
-  billingCustomerGstin: string;
-  billingCustomerAddress: string;
-  billingSaveCustomer: boolean;
-  billingDate: string;
-  billingDueDate: string;
-  billingPoNumber: string;
-  billingPoDate: string;
-  billingContactPerson: string;
-  billingPlaceOfSupply: string;
-  billingWaybillNo: string;
-  billingLrNo: string;
-  billingDeliveryNote: string;
-  billingVehicleNo: string;
-  billingShippingMethod: string;
-  billingShippingCharge: string;
-  billingShippingGstRate: string;
-  billingPaymentMode: string;
-  billingPaidAmount: string;
-  billingNotes: string;
-  invoice?: Invoice;
-  purchaseLines: Array<{ product: Product; quantity: number; unit_price: number; gst_rate: number }>;
-  reportFrom: string;
-  reportTo: string;
-  toast?: string;
-} = { page: "dashboard", products: [], customers: [], cart: [], billingQuery: "", billingInterstate: false, billingCustomerId: "", billingCustomerName: "", billingCustomerPhone: "", billingCustomerGstin: "", billingCustomerAddress: "", billingSaveCustomer: true, billingDate: today(), billingDueDate: "", billingPoNumber: "", billingPoDate: "", billingContactPerson: "", billingPlaceOfSupply: "", billingWaybillNo: "", billingLrNo: "", billingDeliveryNote: "", billingVehicleNo: "", billingShippingMethod: "", billingShippingCharge: "0", billingShippingGstRate: "0", billingPaymentMode: "Cash", billingPaidAmount: "0", billingNotes: "", purchaseLines: [], reportFrom: monthStart(), reportTo: today() };
+// ---------- state ----------
+const freshBill = () => ({
+  customerId: "", customerName: "", customerPhone: "", customerGstin: "", customerAddress: "", saveCustomer: true,
+  date: today(), dueDate: "", poNumber: "", poDate: "", contactPerson: "", placeOfSupply: "",
+  waybillNo: "", lrNo: "", deliveryNote: "", vehicleNo: "", shippingMethod: "",
+  shippingCharge: "0", shippingGstRate: "0", paymentMode: "Cash", paidAmount: "", notes: "", interstate: false,
+});
+type Bill = ReturnType<typeof freshBill>;
+const freshPurchase = () => ({ vendorName: "", vendorGstin: "", billDate: today(), paidAmount: "0", notes: "" });
+type PurchaseForm = ReturnType<typeof freshPurchase>;
 
+const state = {
+  page: "dashboard" as Page,
+  loading: false,
+  error: "" as string,
+  products: [] as Product[],
+  customers: [] as Customer[],
+  cart: [] as CartItem[],
+  billingQuery: "",
+  bill: freshBill(),
+  invoice: undefined as Invoice | undefined,
+  purchase: freshPurchase(),
+  purchaseLines: [] as PurchaseLine[],
+  stockQuery: "",
+  customerQuery: "",
+  productTab: "all" as "all" | "bag" | "loose" | "other",
+  productSort: "name" as "name" | "price" | "stock",
+  cardQty: {} as Record<number, number>,
+  manageOpen: true,
+  editingProductId: 0,
+  editingCustomerId: 0,
+  reportFrom: monthStart(),
+  reportTo: today(),
+  dashboard: undefined as RecordData | undefined,
+  report: undefined as RecordData | undefined,
+  payments: undefined as RecordData[] | undefined,
+  drives: undefined as RecordData[] | undefined,
+  settings: undefined as RecordData | undefined,
+  printers: undefined as string[] | undefined,
+  license: undefined as RecordData | undefined,
+  licenseBlocked: "Checking license…", // non-empty = show only the license screen
+};
+
+const PAGES: Record<Page, { title: string; description: string; label: string }> = {
+  dashboard: { title: "Overview", description: "Sales, stock and receivables at a glance", label: "Overview" },
+  billing: { title: "Billing", description: "Scan or pick products, then save and print the GST bill", label: "Billing" },
+  purchase: { title: "Purchase Entry", description: "Record supplier bills and incoming stock", label: "Purchase" },
+  stock: { title: "Stock", description: "Products, barcodes, prices and reorder levels", label: "Stock" },
+  customers: { title: "Customers", description: "Buyer details, GSTINs, credit limits and dues", label: "Customers" },
+  payments: { title: "Payments", description: "Collections against customer receivables", label: "Payments" },
+  reports: { title: "Reports", description: "Sales, GST and collection reports", label: "Reports" },
+  backup: { title: "Backup & Restore", description: "Encrypted USB backup of your POS data", label: "Backup" },
+  settings: { title: "Settings", description: "Business profile and invoice numbering", label: "Settings" },
+};
+
+const ICONS: Record<string, string> = {
+  dashboard: '<rect x="3.5" y="3.5" width="7" height="7" rx="3.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="3.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="3.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="3.5"/>',
+  billing: '<path d="M5 8h14l-1.2 12.2a1 1 0 0 1-1 .8H7.2a1 1 0 0 1-1-.8L5 8Z"/><path d="M9 10V6.5a3 3 0 0 1 6 0V10"/>',
+  reports: '<rect x="5" y="4" width="14" height="17" rx="2.5"/><path d="M9 3h6v3H9zM8.5 11h.01M11.5 11H16M8.5 15h.01M11.5 15H16"/>',
+  payments: '<path d="M4 7.5A2.5 2.5 0 0 1 6.5 5H19v14H6.5A2.5 2.5 0 0 1 4 16.5v-9Z"/><path d="M15 11h4v4h-4a2 2 0 0 1 0-4Z"/>',
+  manage: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6M9 12h6"/>',
+  backup: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  expand: '<path d="M14 4h6v6M10 20H4v-6M20 4l-6.5 6.5M4 20l6.5-6.5"/>',
+  printer: '<path d="M7 9V3.5h10V9M7 17.5H5a1.5 1.5 0 0 1-1.5-1.5v-5A1.5 1.5 0 0 1 5 9.5h14a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-2"/><path d="M7 14h10v6.5H7z"/>',
+  plus: '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M12 8.5v7M8.5 12h7"/>',
+  chevron: '<path d="m6 15 6-6 6 6"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+  next: '<path d="m9 6 6 6-6 6"/>',
+  prev: '<path d="m15 6-6 6 6 6"/>',
+  pause: '<rect x="6" y="5" width="4" height="14" rx="1.2"/><rect x="14" y="5" width="4" height="14" rx="1.2"/>',
+  clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  edit: '<path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17v3Z"/><path d="m14.5 7.5 3 3"/>',
+  user: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/>',
+  note: '<path d="M5 4h14v11l-5 5H5V4Z"/><path d="M14 20v-5h5M8.5 9h7M8.5 12.5h4"/>',
+  trash: '<path d="M4.5 7h15M10 11v6M14 11v6M6.5 7l1 12.5a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5l1-12.5M9 7V4.5h6V7"/>',
+  exit: '<path d="M15 4h3.5A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5H15"/><path d="M10 16l-4-4 4-4M6 12h10"/>',
+  cart: '<circle cx="9" cy="20" r="1.3"/><circle cx="18" cy="20" r="1.3"/><path d="M2.5 3.5h3l2.4 11.6a1.5 1.5 0 0 0 1.5 1.2h8.4a1.5 1.5 0 0 0 1.5-1.1L21 8H6.5"/>',
+};
+const icon = (name: string, className = "icon") => `<svg class="${className}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
+const logo = `<svg class="logo" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="14" fill="none" stroke="#d32f2f" stroke-width="8" stroke-dasharray="70 18" transform="rotate(-70 20 20)"/></svg>`;
+
+// ---------- API ----------
 async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
-  // The Python sidecar can take a moment to start on first launch. GET calls
-  // are safe to retry; writes deliberately are not retried to avoid duplicates.
-  const attempts = (options.method || "GET").toUpperCase() === "GET" ? 12 : 1;
+  // The Python service may still be starting on first launch. GET calls are
+  // safe to retry; writes are never retried, to avoid duplicate bills.
+  const attempts = (options.method || "GET").toUpperCase() === "GET" ? 10 : 1;
   let lastError: unknown;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    let response: Response;
     try {
-      const response = await fetch(`${API}${path}`, { headers: { "Content-Type": "application/json", ...(options.headers || {}) }, ...options });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.error || "The local POS service is unavailable");
-      return body as T;
+      response = await fetch(`${API}${path}`, { ...options, headers: { "Content-Type": "application/json", ...(options.headers || {}) } });
     } catch (error) {
-      lastError = error;
+      lastError = new Error("Cannot reach the POS service. Make sure it is running.");
       if (attempt < attempts - 1) await new Promise(resolve => window.setTimeout(resolve, 300));
+      continue;
     }
+    const body = await response.json().catch(() => ({}));
+    // Server-side validation errors are final: do not retry them.
+    if (!response.ok && (body as RecordData).license) { state.licenseBlocked = String((body as RecordData).error); draw(); }
+    if (!response.ok) throw new Error((body as RecordData).error ? String((body as RecordData).error) : `Request failed (${response.status})`);
+    return body as T;
   }
-  throw lastError instanceof Error ? lastError : new Error("The local POS service is unavailable");
+  throw lastError instanceof Error ? lastError : new Error("Cannot reach the POS service");
 }
-
-function toast(message: string): void {
-  state.toast = message;
-  render();
-  window.setTimeout(() => { if (state.toast === message) { state.toast = undefined; render(); } }, 3500);
-}
+const post = <T>(path: string, body: unknown) => api<T>(path, { method: "POST", body: JSON.stringify(body) });
 
 async function loadLookups(): Promise<void> {
   [state.products, state.customers] = await Promise.all([api<Product[]>("/products"), api<Customer[]>("/customers")]);
+  // Keep cart lines pointing at current product data (price / stock).
+  state.cart = state.cart.flatMap(line => { const product = state.products.find(item => item.id === line.product.id); return product ? [{ ...line, product }] : []; });
 }
 
-function navItem(page: Page, icon: string, label: string): string {
-  return `<button class="nav-item ${state.page === page ? "active" : ""}" data-page="${page}"><span>${icon}</span>${label}</button>`;
+// ---------- toast ----------
+let toastTimer = 0;
+function toast(message: string, tone: Tone = "success"): void {
+  let element = document.querySelector<HTMLDivElement>("#toast");
+  if (!element) { element = document.createElement("div"); element.id = "toast"; element.setAttribute("role", "status"); document.body.appendChild(element); }
+  element.className = `toast ${tone}`;
+  element.textContent = `${tone === "error" ? "⚠ " : tone === "success" ? "✓ " : ""}${message}`;
+  element.hidden = false;
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { element!.hidden = true; }, tone === "error" ? 6000 : 3200);
 }
 
-function shell(content: string, heading: string, description: string): string {
-  return `<div class="shell">
-    <aside class="sidebar">
-      <div class="brand"><div class="brand-mark">R</div><div><strong>Rajamani</strong><small>Rice Mill POS</small></div></div>
-      <nav>
-        ${navItem("dashboard", "▦", "Dashboard")}
-        ${navItem("billing", "▣", "GST Billing")}
-        ${navItem("purchase", "↙", "Purchase Entry")}
-        ${navItem("stock", "▤", "Stock Management")}
-        ${navItem("customers", "♙", "Customers")}
-        ${navItem("payments", "₹", "Payments")}
-        ${navItem("reports", "▥", "Reports")}
-        ${navItem("backup", "◒", "USB Backup")}
-      </nav>
-      <button class="nav-item bottom ${state.page === "settings" ? "active" : ""}" data-page="settings"><span>⚙</span>Settings</button>
-      <div class="offline"><i></i> Offline-first · Local data</div>
-    </aside>
-    <main>
-      <header><div><p class="eyebrow">RAJAMANI RICE MILL</p><h1>${heading}</h1><p class="subhead">${description}</p></div><div class="date-chip">${new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric" }).format(new Date())}</div></header>
-      <section class="content">${content}</section>
-    </main>
-    ${state.toast ? `<div class="toast">✓ ${escape(state.toast)}</div>` : ""}
+// ---------- loading / navigation ----------
+let loadSeq = 0;
+async function loadPage(): Promise<void> {
+  const page = state.page;
+  const seq = ++loadSeq;
+  state.loading = true;
+  try {
+    const tasks: Array<Promise<unknown>> = [];
+    if (["billing", "purchase", "stock", "customers", "payments"].includes(page)) tasks.push(loadLookups());
+    if (page === "dashboard" || page === "billing") tasks.push(api<RecordData>("/dashboard").then(data => { state.dashboard = data; }));
+    if (page === "payments") tasks.push(api<RecordData[]>("/payments").then(data => { state.payments = data; }));
+    if (page === "reports") tasks.push(api<RecordData>(`/reports?from=${encodeURIComponent(state.reportFrom)}&to=${encodeURIComponent(state.reportTo)}`).then(data => { state.report = data; }));
+    if (page === "backup") tasks.push(api<RecordData[]>("/backup/drives").then(data => { state.drives = data; }));
+    if (page === "settings") tasks.push(api<string[]>("/printers").then(data => { state.printers = data; }));
+    if (page === "settings") tasks.push(api<RecordData>("/license").then(data => { state.license = data; }));
+    if (page === "settings" || !state.settings) tasks.push(api<RecordData>("/settings").then(data => { state.settings = data; }));
+    await Promise.all(tasks);
+    if (seq !== loadSeq) return;
+    if (page === "billing") restoreDraft();
+    state.error = "";
+  } catch (error) {
+    if (seq !== loadSeq) return;
+    state.error = errorText(error, "Cannot reach the POS service");
+  }
+  state.loading = false;
+  draw();
+}
+
+function go(page: Page): void {
+  if (state.page !== page) {
+    state.editingProductId = 0; state.editingCustomerId = 0; pos.modal = "";
+  }
+  state.page = page;
+  // pushState gives the browser Back/Forward buttons real history to walk.
+  if (location.hash !== `#${page}`) history.pushState(null, "", `#${page}`);
+  draw();
+  window.scrollTo({ top: 0 });
+  void loadPage();
+}
+
+// ---------- rendering ----------
+function captureFocus(): { selector: string; start: number | null; end: number | null } | undefined {
+  const active = document.activeElement as HTMLInputElement | null;
+  if (!active || active === document.body || !app.contains(active)) return undefined;
+  let selector = active.id ? `#${CSS.escape(active.id)}` : "";
+  if (!selector) {
+    const attribute = Array.from(active.attributes).find(attr => attr.name.startsWith("data-"));
+    if (attribute) selector = `[${attribute.name}="${CSS.escape(attribute.value)}"]`;
+  }
+  if (!selector) return undefined;
+  let start: number | null = null, end: number | null = null;
+  try { start = active.selectionStart; end = active.selectionEnd; } catch { /* not a text field */ }
+  return { selector, start, end };
+}
+
+function restoreFocus(saved: ReturnType<typeof captureFocus>): void {
+  if (!saved) return;
+  const element = app.querySelector<HTMLInputElement>(saved.selector);
+  if (!element) return;
+  element.focus({ preventScroll: true });
+  try { if (saved.start !== null && saved.end !== null) element.setSelectionRange(saved.start, saved.end); } catch { /* not supported for this input type */ }
+}
+
+function draw(): void {
+  const focus = captureFocus();
+  if (state.licenseBlocked) { app.innerHTML = licenseGate(); return; }
+  app.innerHTML = shell();
+  if (state.page === "billing") persistDraft();
+  if (state.page === "stock" && state.stockQuery) applyTableFilter("stock-table", state.stockQuery);
+  if (state.page === "customers" && state.customerQuery) applyTableFilter("customer-table", state.customerQuery);
+  restoreFocus(focus);
+}
+
+function navItem(page: Page, iconName: string = page): string {
+  const active = state.page === page;
+  return `<button class="nav-item ${active ? "active" : ""}" data-page="${page}"${active ? ' aria-current="page"' : ""}>${icon(iconName)}<span>${PAGES[page].label}</span></button>`;
+}
+
+function navSub(page: Page): string {
+  const active = state.page === page;
+  return `<button class="nav-sub ${active ? "active" : ""}" data-page="${page}"${active ? ' aria-current="page"' : ""}><span>${PAGES[page].label}</span>${active ? icon("check") : ""}</button>`;
+}
+
+const clockFormat = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", weekday: "short", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+
+/** Billing runs as its own full-screen POS: no sidebar, a slim cashier bar only. */
+function posShell(): string {
+  const businessName = String(state.settings?.business_name || "Rajamani Rice Mill");
+  return `<div class="pos-shell">
+    <header class="pos-topbar">
+      <div class="pos-brand">${logo}<div><strong>${escape(businessName)}</strong><small>Billing counter</small></div></div>
+      <div class="pos-keys"><span><kbd>F2</kbd>Search</span><span><kbd>F3</kbd>Customer</span><span><kbd>F4</kbd>Cash</span><span><kbd>F8</kbd>Hold</span><span><kbd>F9</kbd>Save</span></div>
+      <div class="pos-top-actions">
+        ${state.loading ? `<span class="sync" aria-live="polite"><i class="spinner"></i></span>` : ""}
+        <span class="pos-clock" id="pos-clock">${clockFormat.format(new Date())}</span>
+        <button class="top-button exit" data-page="dashboard" title="Back to dashboard">${icon("exit")}<span>Exit POS</span></button>
+      </div>
+    </header>
+    <main class="pos-body">${state.error ? connectionError() : billingPage()}</main>
+    ${pos.modal ? modalHtml() : ""}
   </div>`;
 }
 
-function empty(message: string, button?: string): string {
-  return `<div class="empty"><div>◌</div><h3>${message}</h3>${button || ""}</div>`;
+function shell(): string {
+  if (state.page === "billing") return posShell();
+  const meta = PAGES[state.page];
+  const businessName = String(state.settings?.business_name || "Rajamani Rice Mill");
+  const manageActive = ["stock", "purchase", "customers"].includes(state.page);
+  return `<div class="shell">
+    <aside class="sidebar">
+      <div class="brand">${logo}<div><strong>${escape(businessName)}</strong><small>Your POS Assistant</small></div></div>
+      <nav class="nav-group" aria-label="Main">
+        ${navItem("dashboard")}${navItem("reports")}${navItem("payments")}
+      </nav>
+      <div class="nav-group nav-manage">
+        <button class="nav-section ${manageActive ? "has-active" : ""}" id="toggle-manage" aria-expanded="${state.manageOpen}">${icon("manage")}<span>Manage</span>${icon("chevron", `icon chevron ${state.manageOpen ? "" : "closed"}`)}</button>
+        <div class="nav-tree" ${state.manageOpen ? "" : "hidden"}>${navSub("stock")}${navSub("purchase")}${navSub("customers")}</div>
+        ${navItem("backup")}${navItem("settings")}
+      </div>
+    </aside>
+    <main>
+      <header class="page-head"><div><h1>${meta.title}</h1><p class="subhead">${meta.description}</p></div><div class="header-actions">${state.loading ? `<span class="sync" aria-live="polite"><i class="spinner"></i>Loading</span>` : ""}<div class="date-chip">${headerDate.format(new Date())}</div></div></header>
+      <section class="content">${state.error ? connectionError() : pageContent()}</section>
+    </main>
+  </div>`;
 }
 
-function stat(title: string, value: string, hint: string, tone = "teal"): string {
-  return `<article class="stat ${tone}"><p>${title}</p><strong>${value}</strong><small>${hint}</small></article>`;
+function connectionError(): string {
+  const startCommand = "npm run dev";
+  return `<div class="panel connection-error"><div class="error-icon">!</div><h2>Cannot load data</h2><p>${escape(state.error)}</p><p class="muted-text">If the POS service is stopped, start it with <code>${startCommand}</code></p><button class="primary" id="retry">Try again</button></div>`;
 }
 
-async function dashboardPage(): Promise<string> {
-  const data = await api<RecordData>("/dashboard");
-  const low = (data.low_stock || []) as RecordData[];
-  const recent = (data.recent_invoices || []) as RecordData[];
-  return shell(`<div class="stats-grid">
-    ${stat("Today's sales", rupees((data.sales as RecordData).amount), `${(data.sales as RecordData).count || 0} invoices today`, "teal")}
-    ${stat("Stock value", rupees((data.stock as RecordData).amount), `${(data.stock as RecordData).count || 0} active products`, "blue")}
-    ${stat("Customer dues", rupees((data.due as RecordData).amount), `${(data.due as RecordData).count || 0} customers pending`, "orange")}
-    ${stat("Low stock", String(low.length), "Needs attention", "red")}
+function pageContent(): string {
+  switch (state.page) {
+    case "dashboard": return dashboardPage();
+    case "billing": return billingPage();
+    case "purchase": return purchasePage();
+    case "stock": return stockPage();
+    case "customers": return customersPage();
+    case "payments": return paymentsPage();
+    case "reports": return reportsPage();
+    case "backup": return backupPage();
+    case "settings": return settingsPage();
+  }
+}
+
+const loadingBlock = () => `<div class="loading-block"><i class="spinner"></i>Loading…</div>`;
+const empty = (message: string, extra = "") => `<div class="empty"><div class="empty-icon" aria-hidden="true">${icon("billing")}</div><h3>${message}</h3>${extra}</div>`;
+const stat = (title: string, value: string, hint: string, tone = "teal") => `<article class="stat ${tone}"><p>${title}</p><strong>${value}</strong><small>${hint}</small></article>`;
+const options = (values: string[], selected: string) => values.map(value => `<option ${value === selected ? "selected" : ""}>${escape(value)}</option>`).join("");
+
+const asRows = (value: unknown) => (Array.isArray(value) ? value : []) as RecordData[];
+const asRecord = (value: unknown) => (value && typeof value === "object" ? value : {}) as RecordData;
+const plural = (count: unknown, word: string) => `${number(n(count))} ${word}${n(count) === 1 ? "" : "s"}`;
+const shortDate = (iso: unknown) => { const d = new Date(`${String(iso)}T00:00:00`); return Number.isNaN(d.getTime()) ? String(iso || "") : d.toLocaleDateString("en-IN", { day: "numeric", month: "short" }); };
+
+function changeVs(current: number, previous: number): string {
+  if (!previous) return current ? `<span class="trend up">New today</span>` : `<span class="trend">No sales yesterday</span>`;
+  const pct = Math.round(((current - previous) / previous) * 100);
+  return `<span class="trend ${pct >= 0 ? "up" : "down"}">${pct >= 0 ? "▲" : "▼"} ${Math.abs(pct)}%</span> vs yesterday`;
+}
+
+function panel(title: string, sub: string, body: string, action = "", cls = ""): string {
+  return `<section class="panel dash-panel ${cls}"><div class="panel-title"><div><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ""}</div>${action}</div>${body}</section>`;
+}
+
+/** Labelled horizontal bars: one hue, length = share of the largest value. */
+function barList(items: Array<{ label: string; value: number; detail: string }>, emptyText: string): string {
+  if (!items.length) return `<div class="dash-empty">${emptyText}</div>`;
+  const max = Math.max(...items.map(item => item.value), 1);
+  return `<div class="bar-list">${items.map(item => `<div class="bar-item"><div class="bar-head"><b>${escape(item.label)}</b><span>${item.detail}</span></div><div class="bar-track"><i style="width:${Math.max(2, (item.value / max) * 100).toFixed(1)}%"></i></div></div>`).join("")}</div>`;
+}
+
+/** 14-day sales columns with a hover tooltip on each day. */
+function salesTrend(trend: RecordData[]): string {
+  const total = trend.reduce((sum, day) => sum + n(day.amount), 0);
+  if (!total) return `<div class="dash-empty tall">No sales in the last 14 days yet. Bills you save will show here day by day.</div>`;
+  const max = Math.max(...trend.map(day => n(day.amount)));
+  const peak = trend.findIndex(day => n(day.amount) === max);
+  return `<div class="trend-chart" role="img" aria-label="Daily sales for the last 14 days, peak ${rupees(max)} on ${shortDate(trend[peak]?.day)}">
+    ${trend.map((day, index) => {
+      const amount = n(day.amount);
+      const height = amount ? Math.max(3, (amount / max) * 100) : 0;
+      const isToday = index === trend.length - 1;
+      return `<div class="tcol ${isToday ? "today" : ""}" tabindex="0">
+        <div class="tbar-wrap">${index === peak ? `<span class="tpeak">${rupees(max)}</span>` : ""}<div class="tbar ${amount ? "" : "zero"}" style="height:${height.toFixed(1)}%"></div></div>
+        <span class="tlabel">${isToday ? "Today" : index % 2 === trend.length % 2 ? "" : shortDate(day.day)}</span>
+        <div class="ttip"><b>${shortDate(day.day)}</b><span>${rupees(amount)}</span><small>${plural(day.count, "bill")}</small></div>
+      </div>`;
+    }).join("")}
   </div>
-  <div class="two-col">
-    <section class="panel"><div class="panel-title"><div><h2>Recent invoices</h2><p>Latest completed sales</p></div><button class="text-button" data-page="billing">New bill →</button></div>
-      ${recent.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Customer</th><th>Date</th><th class="right">Total</th><th class="right">Due</th><th></th></tr></thead><tbody>${recent.map(row => `<tr><td><b>${escape(row.invoice_no)}</b></td><td>${escape(row.customer_name)}</td><td>${escape(row.invoice_date)}</td><td class="right">${rupees(row.grand_total)}</td><td class="right ${n(row.balance_amount) ? "due" : ""}">${rupees(row.balance_amount)}</td><td class="right"><button class="text-button" data-print-a4="${row.id}">A4</button></td></tr>`).join("")}</tbody></table></div>` : empty("No invoices yet", `<button class="primary" data-page="billing">Create your first bill</button>`)}</section>
-    <section class="panel"><div class="panel-title"><div><h2>Low-stock items</h2><p>At or below their reorder level</p></div><button class="text-button" data-page="stock">Manage stock →</button></div>
-      ${low.length ? `<div class="alert-list">${low.map(row => `<div class="alert-row"><div class="avatar amber">!</div><div><b>${escape(row.name)}</b><span>${number(row.stock_qty)} ${escape(row.unit)} remaining · Reorder at ${number(row.reorder_level)}</span></div></div>`).join("")}</div>` : `<div class="healthy">✓ Your stock levels look healthy.</div>`}</section>
-  </div>`, "Dashboard", "A live view of sales, stock and receivables");
+  <div class="trend-foot"><span>14-day total <b>${rupees(total)}</b></span><span>Daily average <b>${rupees(total / 14)}</b></span><span>Best day <b>${shortDate(trend[peak]?.day)} · ${rupees(max)}</b></span></div>`;
 }
 
-function cartTotals(interstate: boolean): { gross: number; discount: number; taxable: number; cgst: number; sgst: number; igst: number; total: number } {
-  const base = state.cart.reduce((sum, line) => {
-    const gross = n(line.product.sale_price) * line.quantity;
-    const discount = gross * Math.min(Math.max(line.discountPercent, 0), 100) / 100;
-    const taxable = gross - discount;
-    const cgst = interstate ? 0 : taxable * n(line.product.cgst_rate) / 100;
-    const sgst = interstate ? 0 : taxable * n(line.product.sgst_rate) / 100;
-    const igst = interstate ? taxable * n(line.product.igst_rate) / 100 : 0;
-    return {
-      gross: sum.gross + gross,
-      discount: sum.discount + discount,
-      taxable: sum.taxable + taxable,
-      cgst: sum.cgst + cgst,
-      sgst: sum.sgst + sgst,
-      igst: sum.igst + igst,
-      total: sum.total + taxable + cgst + sgst + igst,
-    };
-  }, { gross: 0, discount: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, total: 0 });
-  const shipping = Math.max(n(state.billingShippingCharge), 0);
-  const shipRate = Math.min(Math.max(n(state.billingShippingGstRate), 0), 100);
-  const shipTax = shipping * shipRate / 100;
-  const shipCgst = interstate ? 0 : shipTax / 2;
-  const shipSgst = interstate ? 0 : shipTax / 2;
-  const shipIgst = interstate ? shipTax : 0;
+function dashboardPage(): string {
+  const data = state.dashboard;
+  if (!data) return loadingBlock();
+  const sales = asRecord(data.sales), yesterday = asRecord(data.sales_yesterday), month = asRecord(data.month), all = asRecord(data.all_sales);
+  const stock = asRecord(data.stock), customers = asRecord(data.customers), tax = asRecord(data.month_tax), profit = asRecord(data.month_profit);
+  const purchasesMonth = asRecord(data.purchases_month), collected = asRecord(data.collected_today), paymentsMonth = asRecord(data.payments_month);
+  const business = asRecord(data.business);
+  const low = asRows(data.low_stock), recent = asRows(data.recent_invoices).slice(0, 7), dues = asRows(data.dues);
+  const purchases = asRows(data.recent_purchases), payments = asRows(data.recent_payments);
+  const monthName = new Date(`${String(data.today || today())}T00:00:00`).toLocaleDateString("en-IN", { month: "long", year: "numeric" });
+  const gst = n(tax.cgst) + n(tax.sgst) + n(tax.igst);
+  const margin = n(profit.taxable) ? Math.round((n(profit.profit) / n(profit.taxable)) * 100) : 0;
+
+  const kpis = `<div class="stats-grid">
+    ${stat("Today's sales", rupees(sales.amount), `${plural(sales.count, "bill")} · ${changeVs(n(sales.amount), n(yesterday.amount))}`, "teal")}
+    ${stat(`Sales in ${monthName}`, rupees(month.amount), `${plural(month.count, "bill")}${n(month.credit) > 0 ? ` · <span class="due">${rupees(month.credit)} on credit</span>` : ""}`, "blue")}
+    ${stat("Customer dues", rupees(customers.due), `${plural(customers.with_due, "customer")} pending${n(customers.over_limit) ? ` · <span class="due">${n(customers.over_limit)} over limit</span>` : ""}`, "orange")}
+    ${stat("Stock value (cost)", rupees(stock.amount), `${plural(stock.count, "product")} · sells for ${rupees(stock.sale_value)}`, "red")}
+  </div>`;
+
+  const cell = (label: string, value: string, hint: string, tone = "") => `<div class="mini-stat ${tone}"><span>${label}</span><b>${value}</b><small>${hint}</small></div>`;
+  const strip = `<section class="mini-stats">
+    ${cell("Collected today", rupees(collected.amount), `${plural(collected.count, "receipt")}`, "good")}
+    ${cell("Credit given today", rupees(sales.credit), n(sales.credit) ? "Added to customer dues" : "All bills paid", n(sales.credit) ? "warn" : "")}
+    ${cell("Qty sold today", number(n(sales.qty)), "Across all units")}
+    ${cell("GST this month", rupees(gst), `CGST ${rupees(tax.cgst)} · SGST ${rupees(tax.sgst)}${n(tax.igst) ? ` · IGST ${rupees(tax.igst)}` : ""}`)}
+    ${cell("Est. gross profit", rupees(profit.profit), n(profit.taxable) ? `${margin}% margin this month` : "No sales this month", n(profit.profit) < 0 ? "warn" : "")}
+    ${cell("Purchases this month", rupees(purchasesMonth.amount), `${plural(purchasesMonth.count, "bill")}${n(purchasesMonth.unpaid) > 0 ? ` · ${rupees(purchasesMonth.unpaid)} unpaid` : ""}`)}
+  </section>`;
+
+  const modes = asRows(data.pay_modes).map(row => ({ label: String(row.mode || "Other"), value: n(row.amount), detail: `${rupees(row.amount)} · ${plural(row.count, "bill")}` }));
+  const topProducts = asRows(data.top_products).map(row => ({ label: String(row.name), value: n(row.amount), detail: `${rupees(row.amount)} · ${number(n(row.qty))} ${escape(row.unit)}` }));
+  const topCustomers = asRows(data.top_customers).map(row => ({ label: String(row.name), value: n(row.amount), detail: `${rupees(row.amount)} · ${plural(row.count, "bill")}` }));
+
+  const recentTable = recent.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Customer</th><th>When</th><th>Mode</th><th class="right">Total</th><th class="right">Due</th><th></th></tr></thead><tbody>${recent.map(row => `<tr><td><b>${escape(row.invoice_no)}</b><small>${plural(row.item_count, "item")}</small></td><td>${escape(row.customer_name)}</td><td class="nowrap">${escape(timeAgo(row.created_at))}</td><td>${escape(row.payment_mode)}</td><td class="right"><b>${rupees(row.grand_total)}</b></td><td class="right">${n(row.balance_amount) ? `<span class="status due">${rupees(row.balance_amount)}</span>` : `<span class="status paid">Paid</span>`}</td><td class="right nowrap"><button class="text-button" data-print="a4" data-id="${row.id}">A4</button> · <button class="text-button" data-print="thermal" data-id="${row.id}">3"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No invoices yet", `<button class="primary" data-page="billing">Create your first bill</button>`);
+
+  const stockBody = `<div class="stock-pills"><span class="ok">${n(stock.in_stock)} in stock</span><span class="warn">${n(stock.low)} low</span><span class="bad">${n(stock.out_of_stock)} out</span></div>
+    ${low.length ? `<div class="alert-list">${low.map(row => { const out = n(row.stock_qty) <= 0; return `<div class="alert-row"><div class="avatar ${out ? "red" : "amber"}">${out ? "×" : "!"}</div><div><b>${escape(row.name)}</b><span>${out ? `<span class="due">Out of stock</span>` : `${number(n(row.stock_qty))} ${escape(row.unit)} left`} · reorder at ${number(n(row.reorder_level))}</span></div></div>`; }).join("")}</div>` : `<div class="healthy">✓ Stock levels look healthy.</div>`}`;
+
+  const duesBody = dues.length ? `<div class="alert-list">${dues.map(row => { const over = n(row.credit_limit) > 0 && n(row.outstanding) > n(row.credit_limit); return `<div class="alert-row"><span class="avatar-sm">${escape(initials(String(row.name)))}</span><div class="grow"><b>${escape(row.name)}</b><span>${escape(row.phone || row.code)}${over ? ` · <span class="due">over limit</span>` : ""}</span></div><strong class="due">${rupees(row.outstanding)}</strong></div>`; }).join("")}</div>` : `<div class="healthy">✓ No pending customer dues.</div>`;
+
+  const activity = [
+    ...purchases.map(row => ({ when: String(row.bill_date), html: `<div class="alert-row"><div class="avatar in">↓</div><div class="grow"><b>${escape(row.vendor_name)}</b><span>Purchase ${escape(row.purchase_no)} · ${shortDate(row.bill_date)}${n(row.grand_total) - n(row.paid_amount) > 0.005 ? ` · <span class="due">${rupees(n(row.grand_total) - n(row.paid_amount))} unpaid</span>` : ""}</span></div><strong>${rupees(row.grand_total)}</strong></div>` })),
+    ...payments.map(row => ({ when: String(row.payment_date), html: `<div class="alert-row"><div class="avatar good">₹</div><div class="grow"><b>${escape(row.customer_name)}</b><span>Received · ${escape(row.payment_mode)} · ${shortDate(row.payment_date)}</span></div><strong class="good-text">${rupees(row.amount)}</strong></div>` })),
+  ].sort((a, b) => b.when.localeCompare(a.when)).slice(0, 6);
+
+  return `<div class="dash">
+    <div class="dash-hello"><div><h2>${escape(business.business_name || "Rajamani Rice Mill")}</h2><p>${escape(new Date(`${String(data.today || today())}T00:00:00`).toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" }))}${business.fiscal_year ? ` · FY ${escape(business.fiscal_year)}` : ""}${business.gstin ? ` · GSTIN ${escape(business.gstin)}` : ""}</p></div>
+      <div class="dash-actions"><button class="secondary" data-page="purchase">${icon("manage")}Purchase</button><button class="secondary" data-page="payments">${icon("payments")}Receive payment</button><button class="primary" data-page="billing">${icon("billing")}New bill</button></div></div>
+    ${kpis}
+    ${strip}
+    <div class="dash-row wide-left">
+      ${panel("Sales — last 14 days", "Daily bill totals. Hover a day for details.", salesTrend(asRows(data.trend)), `<button class="text-button" data-page="reports">Reports →</button>`)}
+      ${panel("Payment modes", `How ${monthName} bills were paid`, barList(modes, "No bills this month yet."))}
+    </div>
+    <div class="dash-row wide-left">
+      ${panel("Recent invoices", "Latest completed sales", recentTable, `<button class="text-button" data-page="billing">New bill →</button>`)}
+      ${panel("Top products", `Best sellers in ${monthName}`, barList(topProducts, "No products sold this month yet."))}
+    </div>
+    <div class="dash-row three">
+      ${panel("Stock alerts", "At or below reorder level", stockBody, `<button class="text-button" data-page="stock">Stock →</button>`)}
+      ${panel("Customer dues", `${plural(customers.with_due, "customer")} owe ${rupees(customers.due)}`, duesBody, `<button class="text-button" data-page="payments">Collect →</button>`)}
+      ${panel("Top customers", `By sales in ${monthName}`, barList(topCustomers, "No customer sales this month yet."))}
+    </div>
+    <div class="dash-row three">
+      ${panel("Recent purchases & receipts", "Stock bought and money received", activity.length ? `<div class="alert-list">${activity.map(item => item.html).join("")}</div>` : `<div class="dash-empty">No purchases or payments recorded yet.</div>`)}
+      ${panel("All-time totals", "Since this system was set up", `<div class="totals-list">
+        <div><span>Total sales</span><b>${rupees(all.amount)}</b><small>${plural(all.count, "bill")}</small></div>
+        <div><span>Collected on bills</span><b>${rupees(all.paid)}</b><small>at the counter</small></div>
+        <div><span>Total purchases</span><b>${rupees(asRecord(data.purchases_all).amount)}</b><small>${plural(asRecord(data.purchases_all).count, "bill")}</small></div>
+        <div><span>GST collected</span><b>${rupees(all.tax)}</b><small>CGST + SGST + IGST</small></div>
+        <div><span>Customers</span><b>${number(n(customers.count))}</b><small>${plural(customers.with_due, "customer")} with dues</small></div>
+        <div><span>Products</span><b>${number(n(stock.count))}</b><small>${n(stock.out_of_stock)} out of stock</small></div>
+      </div>`)}
+      ${panel(`${monthName} at a glance`, "Money in and out this month", `<div class="totals-list">
+        <div><span>Sales</span><b>${rupees(month.amount)}</b><small>${plural(month.count, "bill")}</small></div>
+        <div><span>Taxable value</span><b>${rupees(tax.taxable)}</b><small>before GST</small></div>
+        <div><span>Payments received</span><b class="good-text">${rupees(paymentsMonth.amount)}</b><small>${plural(paymentsMonth.count, "receipt")}</small></div>
+        <div><span>Purchases</span><b>${rupees(purchasesMonth.amount)}</b><small>${plural(purchasesMonth.count, "bill")}</small></div>
+      </div>`)}
+    </div>
+  </div>`;
+}
+
+// ---------- billing ----------
+type HeldLine = { productId: number; quantity: number; discountPercent: number; description: string; rateOverride?: number };
+type HeldBill = { id: string; savedAt: string; label: string; total: number; bill: Bill; lines: HeldLine[] };
+type LastSale = { invoice: Invoice; change: number };
+
+const DRAFT_KEY = "rajamani.pos.draft.v1";
+const HELD_KEY = "rajamani.pos.held.v1";
+const GSTIN_RE = /^[0-9]{2}[A-Z0-9]{10}[0-9A-Z]{3}$/;
+const WALK_IN = new Set(["", "cash", "cash customer", "walk-in", "walk-in customer", "walkin"]);
+const PAY_MODES = ["Cash", "UPI", "Card", "Bank Transfer", "Credit"];
+const DETAIL_KEYS: Array<keyof Bill> = ["customerGstin", "customerAddress", "placeOfSupply", "dueDate", "poNumber", "poDate", "contactPerson", "shippingMethod", "waybillNo", "lrNo", "deliveryNote", "vehicleNo", "notes"];
+
+const pos = {
+  modal: "" as "" | "details" | "saved" | "recent" | "held",
+  lastSale: undefined as LastSale | undefined,
+  held: [] as HeldBill[],
+  draftRestored: false,
+  customerResults: false,
+  searchOpen: false,
+  pick: -1,
+};
+
+const readJson = <T>(key: string, fallback: T): T => { try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) as T : fallback; } catch { return fallback; } };
+const writeJson = (key: string, value: unknown) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage full or disabled */ } };
+pos.held = readJson<HeldBill[]>(HELD_KEY, []);
+
+const toHeldLines = (): HeldLine[] => state.cart.map(line => ({ productId: line.product.id, quantity: line.quantity, discountPercent: line.discountPercent, description: line.description, rateOverride: line.rateOverride }));
+function fromHeldLines(lines: HeldLine[]): CartItem[] {
+  return lines.flatMap(line => {
+    const product = state.products.find(item => item.id === line.productId);
+    return product ? [{ product, quantity: line.quantity, discountPercent: line.discountPercent, description: line.description || "", rateOverride: line.rateOverride }] : [];
+  });
+}
+
+/** Keeps the bill in progress across refreshes and restarts. */
+function persistDraft(): void {
+  if (!pos.draftRestored) return;
+  writeJson(DRAFT_KEY, { bill: state.bill, lines: toHeldLines() });
+}
+function restoreDraft(): void {
+  if (pos.draftRestored) return;
+  pos.draftRestored = true;
+  const draft = readJson<{ bill?: Partial<Bill>; lines?: HeldLine[] } | null>(DRAFT_KEY, null);
+  if (!draft || state.cart.length) return;
+  state.cart = fromHeldLines(draft.lines || []);
+  state.bill = { ...freshBill(), ...(draft.bill || {}), date: today() };
+}
+
+const lineRate = (line: CartItem) => line.rateOverride ?? n(line.product.sale_price);
+const lineGstRate = (product: Product, interstate: boolean) => interstate ? n(product.igst_rate) : n(product.cgst_rate) + n(product.sgst_rate);
+
+function lineAmounts(line: CartItem, interstate: boolean) {
+  const gross = round2(lineRate(line) * line.quantity);
+  const discount = round2(gross * Math.min(Math.max(line.discountPercent, 0), 100) / 100);
+  const taxable = round2(gross - discount);
+  const cgst = interstate ? 0 : round2(taxable * n(line.product.cgst_rate) / 100);
+  const sgst = interstate ? 0 : round2(taxable * n(line.product.sgst_rate) / 100);
+  const igst = interstate ? round2(taxable * n(line.product.igst_rate) / 100) : 0;
+  return { gross, discount, taxable, cgst, sgst, igst, total: round2(taxable + cgst + sgst + igst) };
+}
+
+/** Mirrors the server's calculation so the screen shows exactly what will be saved. */
+function cartTotals() {
+  const bill = state.bill;
+  const interstate = bill.interstate;
+  const sum = { gross: 0, discount: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, qty: 0 };
+  for (const line of state.cart) {
+    const amounts = lineAmounts(line, interstate);
+    sum.gross += amounts.gross; sum.discount += amounts.discount; sum.taxable += amounts.taxable;
+    sum.cgst += amounts.cgst; sum.sgst += amounts.sgst; sum.igst += amounts.igst; sum.qty += line.quantity;
+  }
+  const shipping = Math.max(round2(n(bill.shippingCharge)), 0);
+  const shipTax = round2(shipping * Math.min(Math.max(n(bill.shippingGstRate), 0), 100) / 100);
+  const shipCgst = interstate ? 0 : round2(shipTax / 2);
+  const shipSgst = interstate ? 0 : round2(shipTax - shipCgst);
+  const taxable = round2(sum.taxable + shipping), cgst = round2(sum.cgst + shipCgst), sgst = round2(sum.sgst + shipSgst), igst = round2(sum.igst + (interstate ? shipTax : 0));
+  const exact = round2(taxable + cgst + sgst + igst);
+  const grand = Math.round(exact);
+  const receivedBlank = bill.paidAmount.trim() === "";
+  const received = receivedBlank ? 0 : Math.max(round2(n(bill.paidAmount)), 0);
+  let paid: number, change = 0;
+  if (receivedBlank) paid = bill.paymentMode === "Credit" ? 0 : grand;
+  else if (bill.paymentMode === "Cash" && received >= grand) { paid = grand; change = round2(received - grand); }
+  else paid = received;
   return {
-    gross: base.gross + shipping,
-    discount: base.discount,
-    taxable: base.taxable + shipping,
-    cgst: base.cgst + shipCgst,
-    sgst: base.sgst + shipSgst,
-    igst: base.igst + shipIgst,
-    total: base.total + shipping + shipTax,
+    items: state.cart.length, qty: round2(sum.qty), gross: round2(sum.gross), discount: round2(sum.discount), shipping, shipTax,
+    taxable, cgst, sgst, igst, roundOff: round2(grand - exact), grand, receivedBlank, received, paid, change, balance: round2(grand - paid),
   };
+}
+
+const selectedCustomer = () => state.customers.find(customer => String(customer.id) === state.bill.customerId);
+
+/** Problems that would make the server reject the bill, shown before saving. */
+function billIssues(totals = cartTotals()): string[] {
+  const issues: string[] = [];
+  const bill = state.bill;
+  if (!state.cart.length) return ["Add at least one item to the bill"];
+  for (const line of state.cart) if (line.quantity > n(line.product.stock_qty)) issues.push(`${line.product.name}: only ${number(line.product.stock_qty)} ${line.product.unit} in stock`);
+  if (totals.balance < 0) issues.push("Received amount is more than the bill total");
+  const gstin = bill.customerGstin.trim().toUpperCase().replace(/\s/g, "");
+  if (gstin && !GSTIN_RE.test(gstin)) issues.push("Customer GSTIN is not valid (15 characters)");
+  if (totals.balance > 0) {
+    const customer = selectedCustomer();
+    const namedNew = !customer && bill.saveCustomer && !WALK_IN.has(bill.customerName.trim().toLowerCase());
+    if (!customer && !namedNew) issues.push("Enter the customer's name (and keep “Save customer” on) for a credit or part-paid bill");
+    if (customer && n(customer.credit_limit) > 0 && n(customer.outstanding) + totals.balance > n(customer.credit_limit)) issues.push(`Credit limit ${rupees(customer.credit_limit)} exceeded — already due ${rupees(customer.outstanding)}`);
+  }
+  return issues;
+}
+
+function cashSuggestions(total: number): number[] {
+  if (total <= 0) return [];
+  const values = [total, Math.ceil(total / 100) * 100, Math.ceil(total / 500) * 500, Math.ceil(total / 2000) * 2000];
+  return Array.from(new Set(values)).slice(0, 4);
+}
+
+const tab = (attr: string, value: string, label: string, active: boolean, count?: number) =>
+  `<button class="tab ${active ? "active" : ""}" ${attr}="${value}" role="tab" aria-selected="${active}">${label}${count !== undefined ? `<span class="badge">${count}</span>` : ""}</button>`;
+
+function timeAgo(value: unknown): string {
+  const time = Date.parse(String(value || ""));
+  if (!Number.isFinite(time)) return "";
+  const minutes = Math.floor((Date.now() - time) / 60000);
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} hr ago`;
+  const days = Math.floor(minutes / 1440);
+  return days === 1 ? "Yesterday" : `${days} days ago`;
+}
+
+function matchingProducts(query: string): Product[] {
+  const text = query.trim().toLowerCase();
+  if (!text) return state.products.slice(0, 8);
+  return state.products.filter(product => `${product.name} ${product.barcode || ""} ${product.hsn}`.toLowerCase().includes(text)).slice(0, 8);
+}
+
+function filteredProducts(): Product[] {
+  const text = state.billingQuery.trim().toLowerCase();
+  const list = state.products.filter(product => {
+    if (state.productTab !== "all" && productKind(product) !== state.productTab) return false;
+    return !text || `${product.name} ${product.barcode || ""} ${product.hsn}`.toLowerCase().includes(text);
+  });
+  const sorters: Record<string, (a: Product, b: Product) => number> = {
+    name: (a, b) => a.name.localeCompare(b.name),
+    price: (a, b) => n(a.sale_price) - n(b.sale_price),
+    stock: (a, b) => n(b.stock_qty) - n(a.stock_qty),
+  };
+  return list.sort(sorters[state.productSort]);
+}
+
+// ----- bags vs loose -----
+type Kind = "bag" | "loose" | "other";
+const LOOSE_UNITS = new Set(["kg", "kgs", "kilo", "kilogram"]);
+/** Kg in one bag: the product's bag size, or read from a name like "Ponni Rice 25kg". */
+function bagSize(product: Product): number {
+  const size = n(product.bag_size);
+  if (size > 0) return size;
+  if (product.unit.toLowerCase() !== "bag") return 0;
+  const match = /(\d+(?:\.\d+)?)\s*kg/i.exec(product.name);
+  return match ? n(match[1]) : 0;
+}
+const productKind = (product: Product): Kind => product.unit.toLowerCase() === "bag" || n(product.bag_size) > 0 ? "bag" : LOOSE_UNITS.has(product.unit.toLowerCase()) ? "loose" : "other";
+const unitWord = (product: Product, qty: number) => {
+  const unit = product.unit.toLowerCase();
+  if (unit === "kg") return "kg";
+  return qty === 1 ? product.unit : `${product.unit}${/s$/i.test(product.unit) ? "" : "s"}`;
+};
+const qtyText = (product: Product, qty: number) => `${number(qty)} ${unitWord(product, qty)}`;
+/** "2 bags × 25 kg = 50 kg" for bags, "12.5 kg loose" for loose. */
+function weightText(product: Product, qty: number): string {
+  const size = bagSize(product);
+  if (productKind(product) === "bag") return size ? `${qtyText(product, qty)} × ${number(size)} kg = ${number(round2(qty * size))} kg` : qtyText(product, qty);
+  if (productKind(product) === "loose") return `${number(qty)} kg loose`;
+  return qtyText(product, qty);
+}
+const lineWeight = (line: CartItem) => productKind(line.product) === "bag" ? line.quantity * bagSize(line.product) : productKind(line.product) === "loose" ? line.quantity : 0;
+
+function productTabsHtml(): string {
+  const counts = { all: state.products.length, bag: 0, loose: 0, other: 0 };
+  for (const product of state.products) counts[productKind(product)] += 1;
+  const t = state.productTab;
+  return `${tab("data-product-tab", "all", "All", t === "all", counts.all)}${tab("data-product-tab", "bag", "Bags", t === "bag", counts.bag)}${tab("data-product-tab", "loose", "Loose (kg)", t === "loose", counts.loose)}${counts.other ? tab("data-product-tab", "other", "Others", t === "other", counts.other) : ""}`;
+}
+
+const thumbHue = (id: number) => [222, 158, 28, 340, 265, 190, 8, 120][id % 8];
+const initials = (name: string) => name.replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter(Boolean).slice(0, 2).map(word => word[0]).join("").toUpperCase() || "?";
+
+function productCard(product: Product): string {
+  const stock = n(product.stock_qty);
+  const out = stock <= 0;
+  const low = !out && stock <= n(product.reorder_level);
+  const kind = productKind(product);
+  const size = bagSize(product);
+  const inCart = state.cart.find(line => line.product.id === product.id)?.quantity || 0;
+  const picked = pos.searchOpen && suggestions()[pos.pick]?.id === product.id;
+  const packSize = /(\d+(?:\.\d+)?)\s*(kg|g)\b/i.exec(product.name);
+  const badge = kind === "bag" ? (size ? `<b>${number(size)}</b><small>kg bag</small>` : `<b>Bag</b>`)
+    : kind === "loose" ? `<b>Loose</b><small>per kg</small>`
+    : packSize ? `<b>${escape(packSize[1])}</b><small>${escape(packSize[2].toLowerCase())} ${escape(product.unit)}</small>` : `<b class="unit-only">${escape(product.unit)}</b>`;
+  return `<button class="pcard simple ${kind} ${out ? "is-out" : ""} ${inCart ? "in-cart" : ""} ${picked ? "picked" : ""}" data-pid="${product.id}" data-add-card="${product.id}" ${out ? "disabled" : ""} title="${out ? "Out of stock" : `Tap to add ${kind === "bag" ? "1 bag" : kind === "loose" ? "kg" : "1"} of ${escape(product.name)}`}">
+    ${inCart ? `<span class="pcard-badge">${escape(qtyText(product, inCart))} in bill</span>` : ""}
+    <span class="size-badge">${badge}</span>
+    <span class="pcard-rate"><strong>${rupees(product.sale_price)}</strong><small>per ${kind === "loose" ? "kg" : escape(product.unit)}</small></span>
+    <span class="pcard-name">${escape(product.name)}</span>
+    <span class="pcard-stock ${out ? "due" : low ? "warn" : ""}">${out ? "Out of stock" : `${escape(qtyText(product, stock))} left`}</span>
+  </button>`;
+}
+
+function productGridHtml(): string {
+  if (!state.products.length) return empty("No products yet", `<p>Add rice and by-products to start billing.</p><button class="primary" data-page="stock">Add products</button>`);
+  const list = filteredProducts();
+  return list.length ? list.map(productCard).join("") : empty("No matching products", "<p>Try another name, barcode or tab.</p>");
+}
+
+function refreshGrid(): void {
+  const grid = field<HTMLDivElement>("#product-grid");
+  if (grid) grid.innerHTML = productGridHtml();
+  refreshSuggest();
+}
+
+// ----- type-ahead product list (arrow keys + Enter) -----
+const SUGGEST_LIMIT = 60;
+const suggestions = (): Product[] => filteredProducts().slice(0, SUGGEST_LIMIT);
+
+function suggestHtml(): string {
+  const list = suggestions();
+  if (!list.length) return `<div class="suggest-empty">No product matches “${escape(state.billingQuery.trim())}”</div>`;
+  return list.map((product, index) => {
+    const stock = n(product.stock_qty);
+    const out = stock <= 0;
+    const low = !out && stock <= n(product.reorder_level);
+    return `<button type="button" class="suggest-option ${index === pos.pick ? "active" : ""}" data-suggest="${product.id}" data-index="${index}" role="option" aria-selected="${index === pos.pick}" ${out ? "disabled" : ""}>
+      <span class="thumb small" style="--h:${thumbHue(product.id)}">${escape(initials(product.name))}</span>
+      <span class="suggest-info"><b>${escape(product.name)}</b><small>${productKind(product) === "bag" && bagSize(product) ? `${number(bagSize(product))} kg bag · ` : productKind(product) === "loose" ? "Loose · " : ""}<span class="${out ? "due" : low ? "warn" : ""}">${out ? "Out of stock" : `${number(stock)} ${escape(product.unit)} in stock`}</span></small></span>
+      <span class="suggest-price"><strong>${rupees(product.sale_price)}</strong><small>/${escape(product.unit)}</small></span>
+      ${index === pos.pick ? `<kbd>Enter</kbd>` : ""}
+    </button>`;
+  }).join("") + `<div class="suggest-hint"><span><kbd>↑</kbd><kbd>↓</kbd> Move</span><span><kbd>Enter</kbd> Add</span><span><kbd>Esc</kbd> Close</span></div>`;
+}
+
+/** Updates the dropdown and the highlighted grid card without redrawing the page. */
+function refreshSuggest(): void {
+  const box = field<HTMLDivElement>("#search-results");
+  if (!box) return;
+  const count = suggestions().length;
+  if (pos.pick >= count) pos.pick = count - 1;
+  box.hidden = !pos.searchOpen;
+  box.innerHTML = pos.searchOpen ? suggestHtml() : "";
+  field<HTMLInputElement>("#bill-search")?.setAttribute("aria-expanded", String(pos.searchOpen));
+  const pickedId = pos.searchOpen ? suggestions()[pos.pick]?.id : undefined;
+  document.querySelectorAll<HTMLElement>("#product-grid .pcard").forEach(card => card.classList.toggle("picked", n(card.dataset.pid) === pickedId));
+  if (pos.searchOpen) {
+    box.querySelector(".suggest-option.active")?.scrollIntoView({ block: "nearest" });
+    if (pickedId) field<HTMLElement>(`#product-grid .pcard[data-pid="${pickedId}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function openSuggest(pick = 0): void {
+  pos.searchOpen = true;
+  pos.pick = Math.min(pick, suggestions().length - 1);
+  refreshSuggest();
+}
+
+function closeSuggest(): void {
+  if (!pos.searchOpen) return;
+  pos.searchOpen = false;
+  pos.pick = -1;
+  refreshSuggest();
+}
+
+function moveSuggest(step: number): void {
+  if (!pos.searchOpen) return openSuggest(step > 0 ? 0 : suggestions().length - 1);
+  const count = suggestions().length;
+  if (!count) return;
+  pos.pick = (pos.pick + step + count) % count;
+  refreshSuggest();
+}
+
+function addSuggested(id: number): void {
+  pos.searchOpen = false;
+  pos.pick = -1;
+  addProduct(id, 1, true);
+}
+
+function billInput(key: keyof Bill, label: string, attrs = ""): string {
+  return `<label>${label}<input data-bill="${key}" value="${escape(state.bill[key])}" ${attrs}></label>`;
+}
+
+// ----- cart panel -----
+function customerResultsHtml(): string {
+  const text = state.bill.customerName.trim().toLowerCase();
+  if (!text) return "";
+  const matches = state.customers.filter(customer => `${customer.name} ${customer.phone} ${customer.code} ${customer.gstin}`.toLowerCase().includes(text)).slice(0, 6);
+  const rows = matches.map(customer => `<button class="cust-option" data-pick-customer="${customer.id}"><span class="avatar-sm">${escape(initials(customer.name))}</span><span><b>${escape(customer.name)}</b><small>${escape(customer.phone || customer.code)}${n(customer.outstanding) > 0 ? ` · <span class="due">Due ${rupees(customer.outstanding)}</span>` : ""}</small></span></button>`).join("");
+  const exact = matches.some(customer => customer.name.trim().toLowerCase() === text);
+  return rows + (exact || WALK_IN.has(text) ? "" : `<div class="cust-new">${icon("user")}<span>New customer “${escape(state.bill.customerName.trim())}”${state.bill.saveCustomer ? " will be saved" : ""}</span></div>`);
+}
+
+function customerBlockHtml(): string {
+  const bill = state.bill;
+  const customer = selectedCustomer();
+  const detailCount = DETAIL_KEYS.filter(key => String(bill[key] || "").trim()).length + (n(bill.shippingCharge) > 0 ? 1 : 0);
+  const head = customer
+    ? `<div class="cust-chip"><span class="avatar-sm">${escape(initials(customer.name))}</span><div><b>${escape(customer.name)}</b><small>${escape([customer.phone, customer.gstin].filter(Boolean).join(" · ") || customer.code)}${n(customer.outstanding) > 0 ? ` · <span class="due">Due ${rupees(customer.outstanding)}</span>` : ""}</small></div><button class="icon-button" id="clear-customer" title="Change customer" aria-label="Change customer">×</button></div>`
+    : `<div class="cust-search">${icon("user")}<input id="cust-input" autocomplete="off" placeholder="Customer name or phone  (F3)" value="${escape(bill.customerName)}"><div class="cust-results" id="cust-results" ${pos.customerResults && bill.customerName.trim() ? "" : "hidden"}>${customerResultsHtml()}</div></div>
+       ${bill.customerName.trim() && !WALK_IN.has(bill.customerName.trim().toLowerCase()) ? `<div class="cust-extra"><input data-bill="customerPhone" inputmode="tel" placeholder="Phone (optional)" value="${escape(bill.customerPhone)}"><label class="check"><input data-bill="saveCustomer" type="checkbox" ${bill.saveCustomer ? "checked" : ""}> Save customer</label></div>` : ""}`;
+  return `<div class="cart-customer">${head}
+    <div class="cart-meta"><button class="text-button" id="open-details">${icon("edit")}Details${detailCount || bill.interstate || bill.date !== today() ? ` <span class="badge small">${detailCount + (bill.interstate ? 1 : 0) + (bill.date !== today() ? 1 : 0)}</span>` : ""}</button>${bill.interstate ? `<span class="meta-tag">IGST</span>` : ""}${bill.date !== today() ? `<span class="meta-tag">${escape(bill.date)}</span>` : ""}</div>
+  </div>`;
+}
+
+function cartLinesHtml(): string {
+  if (!state.cart.length) return `<div class="cart-empty">${icon("cart", "icon big")}<p>No items yet</p><small>Tap a product, or type its name and press Enter.<br>Tap again to add another bag.</small></div>`;
+  const interstate = state.bill.interstate;
+  return state.cart.map((line, index) => {
+    const product = line.product;
+    const kind = productKind(product);
+    const amounts = lineAmounts(line, interstate);
+    const over = line.quantity > n(product.stock_qty);
+    const more = Boolean(line.showNote) || line.rateOverride !== undefined || line.discountPercent > 0 || Boolean(line.description && !line.autoDesc);
+    const step = 1;
+    return `<div class="cart-row simple ${over ? "over" : ""}">
+      <div class="line-top"><div class="cart-row-name"><b>${escape(product.name)}</b><small class="weight">${escape(weightText(product, line.quantity))}${over ? ` · <span class="due">only ${escape(qtyText(product, n(product.stock_qty)))} in stock</span>` : ""}</small></div><strong class="row-amount">${rupees(amounts.total)}</strong></div>
+      <div class="line-controls">
+        <div class="stepper big"><button class="step" data-cart-step="${index}" data-delta="-${step}" aria-label="One less">−</button><input class="step-value" data-qty="${index}" type="number" min="0.01" step="${kind === "loose" ? "0.01" : "1"}" inputmode="decimal" value="${line.quantity}" aria-label="Quantity in ${escape(unitWord(product, 2))}"><button class="step plus" data-cart-step="${index}" data-delta="${step}" aria-label="One more">+</button></div>
+        <span class="unit-tag">${escape(unitWord(product, line.quantity))}</span>
+        <span class="rate-tag">@ ${rupees(lineRate(line))}${line.discountPercent > 0 ? ` −${number(line.discountPercent)}%` : ""}</span>
+        <button class="icon-button line-edit ${more ? "on" : ""}" data-note-toggle="${index}" title="Change rate / discount / note" aria-label="Change rate or discount">${icon("edit")}</button>
+        <button class="icon-button danger" data-remove-cart="${index}" title="Remove" aria-label="Remove ${escape(product.name)}">×</button>
+      </div>
+      ${more ? `<div class="row-more">
+        <label class="mini ${line.rateOverride !== undefined ? "edited" : ""}">Rate ₹<input data-rate="${index}" type="number" min="0" step="0.01" value="${lineRate(line)}"></label>
+        <label class="mini">Disc %<input data-disc="${index}" type="number" min="0" max="100" step="0.01" value="${line.discountPercent}"></label>
+        <input class="desc-input" data-desc="${index}" placeholder="Note on invoice" value="${escape(line.autoDesc ? "" : line.description)}">
+      </div>` : ""}
+    </div>`;
+  }).join("");
+}
+
+function summaryHtml(totals = cartTotals()): string {
+  const row = (label: string, value: string, cls = "") => `<div class="sum-row ${cls}"><span>${label}</span><b>${value}</b></div>`;
+  const bags = state.cart.filter(line => productKind(line.product) === "bag").reduce((sum, line) => sum + line.quantity, 0);
+  const loose = state.cart.filter(line => productKind(line.product) === "loose").reduce((sum, line) => sum + line.quantity, 0);
+  const weight = round2(state.cart.reduce((sum, line) => sum + lineWeight(line), 0));
+  const gst = totals.cgst + totals.sgst + totals.igst;
+  return `<div class="sum-simple">
+      ${row("Items", `${totals.items}${bags ? ` · ${number(bags)} bag${bags === 1 ? "" : "s"}` : ""}${loose ? ` · ${number(loose)} kg loose` : ""}`)}
+      ${weight ? row("Total weight", `${number(weight)} kg`) : ""}
+      ${totals.discount > 0 ? row("Discount", `−${rupees(totals.discount)}`, "good") : ""}
+      ${totals.shipping > 0 ? row("Shipping", rupees(totals.shipping)) : ""}
+      ${row("Amount before GST", rupees(totals.taxable))}
+      ${row(state.bill.interstate ? "IGST" : "GST (CGST + SGST)", rupees(gst))}
+      ${Math.abs(totals.roundOff) >= 0.005 ? row("Round off", rupees(totals.roundOff)) : ""}
+    </div>
+    <div class="grand-total"><span>Total</span><strong>${rupees(totals.grand)}</strong></div>`;
+}
+
+function payResultHtml(totals = cartTotals()): string {
+  if (!state.cart.length) return "";
+  if (totals.change > 0) return `<div class="pay-result change"><span>Change to return</span><strong>${rupees(totals.change)}</strong></div>`;
+  if (totals.balance > 0) return `<div class="pay-result due"><span>${totals.paid > 0 ? `Paid ${rupees(totals.paid)} · balance due` : "Full amount on credit"}</span><strong>${rupees(totals.balance)}</strong></div>`;
+  if (totals.balance < 0) return `<div class="pay-result due"><span>Received is more than the total</span><strong>${rupees(-totals.balance)}</strong></div>`;
+  return ""; // paid in full is the normal case; only change or a balance needs attention
+}
+
+function issueHtml(totals = cartTotals()): string {
+  const issues = state.cart.length ? billIssues(totals) : [];
+  return issues.length ? `<p class="bill-issue" role="alert">⚠ ${escape(issues[0])}${issues.length > 1 ? ` <small>(+${issues.length - 1} more)</small>` : ""}</p>` : "";
+}
+
+function cartFooterHtml(): string {
+  const totals = cartTotals();
+  const bill = state.bill;
+  const disabled = !state.cart.length || billIssues(totals).length > 0;
+  return `<div id="cart-summary">${summaryHtml(totals)}</div>
+    <div class="pay-modes" role="radiogroup" aria-label="Payment mode">${PAY_MODES.map(mode => `<button class="chip ${bill.paymentMode === mode ? "on" : ""}" data-pay-mode="${mode}" role="radio" aria-checked="${bill.paymentMode === mode}">${mode === "Bank Transfer" ? "Bank" : mode}</button>`).join("")}</div>
+    <div class="tender">
+      <label class="tender-input"><span>${bill.paymentMode === "Cash" ? "Cash received" : bill.paymentMode === "Credit" ? "Advance paid" : "Amount paid"} <kbd>F4</kbd></span><input id="received" data-bill="paidAmount" type="number" min="0" step="0.01" inputmode="decimal" placeholder="${bill.paymentMode === "Credit" ? "0" : totals.grand > 0 ? `${moneyFmt(totals.grand, 0, 2)} (full)` : "Full amount"}" value="${escape(bill.paidAmount)}"></label>
+      ${bill.paymentMode === "Cash" && totals.grand > 0 ? `<div class="tender-chips">${cashSuggestions(totals.grand).map(value => `<button class="chip" data-tender="${value}">₹${moneyFmt(value, 0, 0)}</button>`).join("")}</div>` : ""}
+    </div>
+    <div id="pay-result">${payResultHtml(totals)}</div>
+    <div id="bill-issue">${issueHtml(totals)}</div>
+    <div class="cart-actions"><button class="secondary" id="hold-bill" ${state.cart.length ? "" : "disabled"}>${icon("pause")}Hold <kbd>F8</kbd></button><button class="primary big" id="complete-bill" ${disabled ? "disabled" : ""}>Save Bill <kbd>F9</kbd></button></div>`;
+}
+
+/** Updates only the parts of the footer that depend on typed amounts, so the field keeps focus. */
+function updateFooter(): void {
+  const totals = cartTotals();
+  const summary = field<HTMLDivElement>("#cart-summary"); if (summary) summary.innerHTML = summaryHtml(totals);
+  const result = field<HTMLDivElement>("#pay-result"); if (result) result.innerHTML = payResultHtml(totals);
+  const issue = field<HTMLDivElement>("#bill-issue"); if (issue) issue.innerHTML = issueHtml(totals);
+  const save = field<HTMLButtonElement>("#complete-bill"); if (save && !save.classList.contains("is-busy")) save.disabled = !state.cart.length || billIssues(totals).length > 0;
+  persistDraft();
 }
 
 function billingPage(): string {
-  const suggested = state.products.filter(product => !state.billingQuery || `${product.name} ${product.barcode} ${product.hsn}`.toLowerCase().includes(state.billingQuery.toLowerCase())).slice(0, 8);
-  const interstate = state.billingInterstate;
-  const totals = cartTotals(interstate);
-  const customerOptions = state.customers.map(customer => `<option value="${customer.id}" ${state.billingCustomerId === String(customer.id) ? "selected" : ""}>${escape(customer.name)}${customer.gstin ? ` · ${escape(customer.gstin)}` : ""}</option>`).join("");
-  return shell(`<div class="billing-layout">
-    <section class="panel bill-panel"><div class="panel-title"><div><h2>New GST invoice</h2><p>Scan a barcode or search your catalogue</p></div><span class="pill">Keyboard barcode scanner ready</span></div>
-      <div class="bill-meta">
-        <label>Saved customer<select id="bill-customer"><option value="">+ New / Walk-in customer</option>${customerOptions}</select></label>
-        <label>Customer name <small>(saves to directory)</small><input id="bill-customer-name" placeholder="Customer / Business name" value="${escape(state.billingCustomerName)}"></label>
-        <label>Phone number<input id="bill-customer-phone" inputmode="tel" placeholder="Mobile number" value="${escape(state.billingCustomerPhone)}"></label>
-        <label>GSTIN <small>(optional for B2B)</small><input id="bill-customer-gstin" maxlength="15" placeholder="e.g. 33AAAAA0000A1Z5" value="${escape(state.billingCustomerGstin)}"></label>
-        <label>Address <small>(optional)</small><input id="bill-customer-address" placeholder="Billing address" value="${escape(state.billingCustomerAddress)}"></label>
-        <label>Invoice date<input id="bill-date" type="date" value="${state.billingDate}"></label>
-        <label>Payment mode<select id="bill-payment"><option ${state.billingPaymentMode === "Cash" ? "selected" : ""}>Cash</option><option ${state.billingPaymentMode === "UPI" ? "selected" : ""}>UPI</option><option ${state.billingPaymentMode === "Card" ? "selected" : ""}>Card</option><option ${state.billingPaymentMode === "Bank Transfer" ? "selected" : ""}>Bank Transfer</option><option ${state.billingPaymentMode === "Credit" ? "selected" : ""}>Credit</option></select></label>
-        <label>Paid now<input id="bill-paid" type="number" min="0" step="0.01" value="${state.billingPaidAmount}"></label>
-        ${!state.billingCustomerId ? `<label class="check auto-save-check"><input id="bill-save-customer" type="checkbox" ${state.billingSaveCustomer ? "checked" : ""}> Add to Customer directory</label>` : ""}
+  const recentCount = ((state.dashboard?.recent_invoices || []) as RecordData[]).length;
+  return `<div class="pos-screen">
+    <section class="pos-catalog">
+      <div class="pos-toolbar">
+        <div class="search-box">${icon("search")}<input id="bill-search" autocomplete="off" role="combobox" aria-controls="search-results" aria-expanded="${pos.searchOpen}" placeholder="Search rice or scan barcode" value="${escape(state.billingQuery)}"><kbd>F2</kbd><div class="search-results" id="search-results" role="listbox" ${pos.searchOpen ? "" : "hidden"}>${pos.searchOpen ? suggestHtml() : ""}</div></div>
+        <button class="pill-button" id="open-held">${icon("pause")}Held${pos.held.length ? `<span class="badge">${pos.held.length}</span>` : ""}</button>
+        <button class="pill-button" id="open-recent">${icon("clock")}Recent${recentCount ? `<span class="badge muted">${recentCount}</span>` : ""}</button>
       </div>
-      <details class="dispatch-box"><summary>Order, dispatch & shipping details (optional)</summary>
-        <div class="bill-meta dispatch-grid">
-          <label>Due date<input id="bill-due-date" type="date" value="${escape(state.billingDueDate)}"></label>
-          <label>P.O. Number<input id="bill-po-number" placeholder="e.g. PO-02" value="${escape(state.billingPoNumber)}"></label>
-          <label>P.O. Date<input id="bill-po-date" type="date" value="${escape(state.billingPoDate)}"></label>
-          <label>Contact person<input id="bill-contact-person" placeholder="Buyer contact name" value="${escape(state.billingContactPerson)}"></label>
-          <label>Place of supply<input id="bill-place-supply" placeholder="e.g. Tamil Nadu (33)" value="${escape(state.billingPlaceOfSupply)}"></label>
-          <label>Shipping method<input id="bill-shipping-method" placeholder="e.g. Truck / Lorry" value="${escape(state.billingShippingMethod)}"></label>
-          <label>Waybill / E-Way No.<input id="bill-waybill" placeholder="Waybill number" value="${escape(state.billingWaybillNo)}"></label>
-          <label>LR No.<input id="bill-lr" placeholder="Lorry receipt no." value="${escape(state.billingLrNo)}"></label>
-          <label>Delivery note<input id="bill-delivery-note" placeholder="Delivery note" value="${escape(state.billingDeliveryNote)}"></label>
-          <label>Vehicle No.<input id="bill-vehicle" placeholder="e.g. TN 38 AB 1234" value="${escape(state.billingVehicleNo)}"></label>
-          <label>Shipping charge (₹)<input id="bill-shipping-charge" type="number" min="0" step="0.01" value="${escape(state.billingShippingCharge)}"></label>
-          <label>Shipping GST %<input id="bill-shipping-gst" type="number" min="0" max="100" step="0.01" value="${escape(state.billingShippingGstRate)}"></label>
-        </div>
-      </details>
-      <div class="scan-row"><input id="bill-search" autofocus placeholder="Scan barcode or search product name / HSN" value="${escape(state.billingQuery)}"><button id="add-first" class="primary">Add item</button></div>
-      <div class="product-suggestions">${suggested.length ? suggested.map(product => `<button class="product-pick" data-add-product="${product.id}"><span>${escape(product.name)}</span><small>${escape(product.barcode || "No barcode")} · ${number(product.stock_qty)} ${escape(product.unit)}</small><b>${rupees(product.sale_price)}</b></button>`).join("") : `<p class="muted">No matching product. Add it from Stock Management first.</p>`}</div>
-      <div class="cart-table">${state.cart.length ? `<table><thead><tr><th>Item</th><th>Rate</th><th>Qty</th><th>Disc %</th><th>GST</th><th class="right">Amount</th><th></th></tr></thead><tbody>${state.cart.map((line, index) => { const gross = line.quantity * n(line.product.sale_price); const taxable = gross * (1 - Math.min(Math.max(line.discountPercent, 0), 100) / 100); const gstRate = interstate ? n(line.product.igst_rate) : n(line.product.cgst_rate) + n(line.product.sgst_rate); const gst = taxable * gstRate / 100; return `<tr><td><b>${escape(line.product.name)}</b><small>${escape(line.product.hsn || "HSN not set")} · ${escape(line.product.unit)}</small><input class="desc-input" data-desc="${index}" placeholder="Optional item note / spec" value="${escape(line.description)}"></td><td>${rupees(line.product.sale_price)}</td><td><input class="qty-input" data-qty="${index}" type="number" min="0.01" step="0.01" value="${line.quantity}"></td><td><input class="qty-input" data-disc="${index}" type="number" min="0" max="100" step="0.01" value="${line.discountPercent}"></td><td>${rupees(gst)}</td><td class="right"><b>${rupees(taxable + gst)}</b></td><td><button class="icon-button danger" data-remove-cart="${index}" title="Remove item">×</button></td></tr>`; }).join("")}</tbody></table>` : empty("Your bill is empty", "<p>Search for an item or scan its barcode to add it.</p>")}</div>
+      <div class="tabs" role="tablist" id="product-tabs">${productTabsHtml()}</div>
+      <div class="pos-grid" id="product-grid">${productGridHtml()}</div>
     </section>
-    <aside class="checkout panel"><div class="panel-title"><div><h2>Bill total</h2><p>GST calculated automatically</p></div></div>
-      ${totals.discount > 0 ? `<div class="total-line"><span>Before discount</span><b>${rupees(totals.gross)}</b></div><div class="total-line"><span>Discount</span><b>-${rupees(totals.discount)}</b></div>` : ""}
-      <div class="total-line"><span>Taxable value</span><b>${rupees(totals.taxable)}</b></div><div class="total-line"><span>CGST</span><b>${rupees(totals.cgst)}</b></div><div class="total-line"><span>SGST</span><b>${rupees(totals.sgst)}</b></div><div class="total-line"><span>IGST</span><b>${rupees(totals.igst)}</b></div>
-      <div class="grand-total"><span>Grand total</span><strong>${rupees(Math.round(totals.total))}</strong><small>Includes round-off</small></div>
-      <label class="check"><input id="bill-interstate" type="checkbox" ${interstate ? "checked" : ""}> Interstate supply (use IGST)</label>
-      <label>Notes<textarea id="bill-notes" rows="2" placeholder="Optional notes for this invoice">${escape(state.billingNotes)}</textarea></label>
-      <button id="complete-bill" class="primary wide" ${state.cart.length ? "" : "disabled"}>Save invoice</button>
-      ${state.invoice ? `<div class="saved-invoice"><b>✓ ${escape(state.invoice.invoice_no)} saved</b><span>Choose your print layout and printer in the system dialog.</span><div><button id="print-thermal" class="secondary">3-inch thermal bill</button><button id="print-a4" class="secondary">A4 GST invoice</button></div></div>` : ""}
+    <aside class="pos-cart" aria-label="Current bill">
+      <div class="cart-head"><div><h2>Bill</h2><small>${escape(state.bill.date === today() ? "Today" : state.bill.date)} · ${state.cart.length} item${state.cart.length === 1 ? "" : "s"}</small></div>${state.cart.length ? `<button class="text-button danger-text" id="clear-bill">${icon("trash")}Clear</button>` : ""}</div>
+      ${customerBlockHtml()}
+      <div class="cart-lines" id="cart-lines">${cartLinesHtml()}</div>
+      <div class="cart-footer">${cartFooterHtml()}</div>
     </aside>
-  </div>`, "GST Billing", "Create tax invoices, scan barcodes and print from either printer");
+  </div>`;
+}
+
+// ----- modals -----
+function modalHtml(): string {
+  const frame = (title: string, body: string, footer: string, wide = false) => `<div class="modal-backdrop" data-close-modal="1"><div class="modal ${wide ? "wide" : ""}" role="dialog" aria-modal="true" aria-label="${escape(title)}"><div class="modal-head"><h2>${title}</h2><button class="icon-button" data-close-modal="1" aria-label="Close">×</button></div><div class="modal-body">${body}</div>${footer ? `<div class="modal-foot">${footer}</div>` : ""}</div></div>`;
+  switch (pos.modal) {
+    case "details": return frame("More details", `
+      <div class="form-grid two">${billInput("date", "Bill date", 'type="date"')}<label class="check big-check"><input data-bill="interstate" type="checkbox" ${state.bill.interstate ? "checked" : ""}> Customer is in another state (IGST)</label></div>
+      <h3 class="modal-section">Buyer GST</h3>
+      <div class="form-grid two">${billInput("customerGstin", "Customer GSTIN", 'maxlength="15" placeholder="33AAAAA0000A1Z5" class="upper"')}${billInput("placeOfSupply", "Place of supply", 'placeholder="Tamil Nadu (33)"')}</div>
+      ${billInput("customerAddress", "Billing address")}
+      <h3 class="modal-section">Order</h3>
+      <div class="form-grid three">${billInput("dueDate", "Due date", 'type="date"')}${billInput("poNumber", "P.O. number")}${billInput("poDate", "P.O. date", 'type="date"')}</div>
+      <h3 class="modal-section">Dispatch</h3>
+      <div class="form-grid three">${billInput("contactPerson", "Contact person")}${billInput("shippingMethod", "Shipping method", 'placeholder="Truck / Lorry"')}${billInput("vehicleNo", "Vehicle no.", 'class="upper" placeholder="TN 38 AB 1234"')}${billInput("waybillNo", "Waybill / E-Way no.")}${billInput("lrNo", "LR no.")}${billInput("deliveryNote", "Delivery note")}</div>
+      <div class="form-grid two">${billInput("shippingCharge", "Shipping charge (₹)", 'type="number" min="0" step="0.01"')}${billInput("shippingGstRate", "Shipping GST %", 'type="number" min="0" max="100" step="0.01"')}</div>
+      <label>Notes on invoice<textarea data-bill="notes" rows="2">${escape(state.bill.notes)}</textarea></label>`, `<button class="primary" data-close-modal="1">Done</button>`, true);
+    case "saved": {
+      const sale = pos.lastSale;
+      if (!sale) return "";
+      const invoice = sale.invoice;
+      return frame("Bill saved", `<div class="saved-hero"><div class="saved-check">${icon("check")}</div><p>Invoice</p><h3>${escape(invoice.invoice_no)}</h3><strong>${rupees(invoice.grand_total)}</strong><span>${escape(invoice.customer_name)} · ${escape(invoice.payment_mode)}</span></div>
+        <div class="saved-stats">${sale.change > 0 ? `<div class="good"><span>Change to return</span><b>${rupees(sale.change)}</b></div>` : ""}<div><span>Paid</span><b>${rupees(invoice.paid_amount)}</b></div><div class="${n(invoice.balance_amount) > 0 ? "bad" : ""}"><span>Balance due</span><b>${rupees(invoice.balance_amount)}</b></div></div>`,
+        `<button class="secondary" data-print="a4">${icon("expand")}A4 invoice</button><button class="primary" data-print="thermal" id="print-thermal-now">${icon("printer")}Print 3-inch bill</button><button class="secondary" data-close-modal="1">New bill <kbd>Esc</kbd></button>`);
+    }
+    case "recent": {
+      const rows = (state.dashboard?.recent_invoices || []) as RecordData[];
+      return frame("Recent bills", rows.length ? `<div class="table-wrap"><table><thead><tr><th>Bill</th><th>Customer</th><th>Time</th><th class="right">Total</th><th>Status</th><th></th></tr></thead><tbody>${rows.map(row => `<tr><td><b>${escape(row.invoice_no)}</b><small>${n(row.item_count)} item${n(row.item_count) === 1 ? "" : "s"} · ${escape(row.payment_mode || "")}</small></td><td>${escape(row.customer_name)}</td><td>${escape(timeAgo(row.created_at))}</td><td class="right"><b>${rupees(row.grand_total)}</b></td><td>${n(row.balance_amount) > 0 ? `<span class="status due">Due ${rupees(row.balance_amount)}</span>` : `<span class="status paid">Paid</span>`}</td><td class="right nowrap"><button class="outline-button slim" data-print="a4" data-id="${row.id}">A4</button> <button class="primary slim" data-print="thermal" data-id="${row.id}">${icon("printer")}3"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No bills yet"), `<button class="secondary" data-page="reports">Open reports</button>`, true);
+    }
+    case "held": return frame("Held bills", pos.held.length ? `<div class="held-list">${pos.held.map(held => `<div class="held-row"><span class="avatar-sm">${escape(initials(held.label))}</span><div><b>${escape(held.label)}</b><small>${held.lines.length} item${held.lines.length === 1 ? "" : "s"} · held ${escape(timeAgo(held.savedAt))}</small></div><strong>${rupees(held.total)}</strong><button class="primary slim" data-resume-held="${held.id}">Resume</button><button class="icon-button danger" data-delete-held="${held.id}" aria-label="Delete held bill">×</button></div>`).join("")}</div>` : empty("No held bills", "<p>Use Hold (F8) to park a bill and serve the next customer.</p>"), "");
+    default: return "";
+  }
+}
+
+function openModal(modal: typeof pos.modal): void {
+  pos.modal = modal;
+  draw();
+  window.setTimeout(() => (field<HTMLElement>("#print-thermal-now") || field<HTMLElement>(".modal input, .modal .primary"))?.focus(), 0);
+}
+function closeModal(): void {
+  const wasSaved = pos.modal === "saved";
+  pos.modal = "";
+  draw();
+  if (wasSaved || state.page === "billing") field<HTMLInputElement>("#bill-search")?.focus();
+}
+
+// ----- actions -----
+function addProduct(id: number, quantity = 1, focusSearch = false): void {
+  const product = state.products.find(item => item.id === id);
+  if (!product) return;
+  const stock = n(product.stock_qty);
+  if (stock <= 0) return toast(`${product.name} is out of stock`, "error");
+  const existing = state.cart.find(item => item.product.id === id);
+  const current = existing?.quantity || 0;
+  let qty = round2(quantity);
+  if (qty <= 0) return toast("Enter a quantity greater than zero", "error");
+  if (current + qty > stock) {
+    qty = round2(stock - current);
+    if (qty <= 0) return toast(`All ${number(stock)} ${product.unit} of ${product.name} are already in the bill`, "error");
+    toast(`Only ${number(stock)} ${product.unit} in stock — added ${number(qty)}`, "info");
+  }
+  if (existing) existing.quantity = round2(current + qty); else state.cart.push({ product, quantity: qty, discountPercent: 0, description: "" });
+  if (focusSearch) state.billingQuery = "";
+  draw();
+  const rows = document.querySelectorAll(".cart-row");
+  const index = state.cart.findIndex(line => line.product.id === id);
+  rows[index]?.scrollIntoView({ block: "nearest" });
+  rows[index]?.classList.add("flash");
+  const qtyInput = field<HTMLInputElement>(`[data-qty="${index}"]`);
+  if (productKind(product) === "loose" && !existing && qtyInput) { qtyInput.focus(); qtyInput.select(); return; }
+  if (focusSearch) field<HTMLInputElement>("#bill-search")?.focus();
+}
+
+function addFromSearch(): void {
+  const text = (field<HTMLInputElement>("#bill-search")?.value || "").trim();
+  if (!text) return toast("Type or scan a product first", "info");
+  const exact = state.products.find(product => product.barcode && product.barcode === text);
+  const match = exact || matchingProducts(text)[0];
+  if (match) addProduct(match.id, 1, true); else toast(`No product matches “${text}”`, "error");
+}
+
+function selectCustomer(id: string): void {
+  const bill = state.bill;
+  bill.customerId = id;
+  const selected = state.customers.find(customer => String(customer.id) === id);
+  bill.customerName = selected?.name || "";
+  bill.customerPhone = selected?.phone || "";
+  bill.customerGstin = selected?.gstin || "";
+  bill.customerAddress = selected?.address || "";
+  bill.placeOfSupply = selected?.state || "";
+  const homeState = String(state.settings?.state || "").trim().toLowerCase();
+  if (selected?.state && homeState) bill.interstate = selected.state.trim().toLowerCase() !== homeState;
+  pos.customerResults = false;
+  draw();
+}
+
+function resetBill(): void {
+  state.cart = [];
+  state.bill = freshBill();
+  state.cardQty = {};
+  persistDraft();
+}
+
+function holdBill(): void {
+  if (!state.cart.length) return toast("Nothing to hold", "info");
+  const label = state.bill.customerName.trim() || "Walk-in customer";
+  pos.held.unshift({ id: `${Date.now()}`, savedAt: new Date().toISOString(), label, total: cartTotals().grand, bill: { ...state.bill }, lines: toHeldLines() });
+  writeJson(HELD_KEY, pos.held);
+  resetBill();
+  toast(`Bill for ${label} held`, "info");
+  draw();
+  field<HTMLInputElement>("#bill-search")?.focus();
+}
+
+function resumeHeld(id: string): void {
+  const held = pos.held.find(item => item.id === id);
+  if (!held) return;
+  pos.held = pos.held.filter(item => item.id !== id);
+  if (state.cart.length) {
+    const label = state.bill.customerName.trim() || "Walk-in customer";
+    pos.held.unshift({ id: `${Date.now()}`, savedAt: new Date().toISOString(), label, total: cartTotals().grand, bill: { ...state.bill }, lines: toHeldLines() });
+  }
+  writeJson(HELD_KEY, pos.held);
+  state.cart = fromHeldLines(held.lines);
+  state.bill = { ...freshBill(), ...held.bill, date: today() };
+  const missing = held.lines.length - state.cart.length;
+  pos.modal = "";
+  toast(missing > 0 ? `Resumed — ${missing} item(s) no longer exist` : `Resumed bill for ${held.label}`, missing > 0 ? "error" : "info");
+  draw();
+}
+
+/** Bag lines print their weight, e.g. "2 bags × 25 kg = 50 kg", plus any note typed by the cashier. */
+function invoiceNote(item: CartItem): string {
+  const typed = item.autoDesc ? "" : item.description.trim();
+  const weight = productKind(item.product) === "bag" && bagSize(item.product) ? weightText(item.product, item.quantity) : "";
+  return [weight, typed].filter(Boolean).join(" · ");
+}
+
+async function saveInvoice(button: HTMLButtonElement): Promise<void> {
+  if (!state.cart.length) return;
+  const totals = cartTotals();
+  const issues = billIssues(totals);
+  if (issues.length) return toast(issues[0], "error");
+  const bill = state.bill;
+  // Cash over-tender: record the bill as fully paid; the difference is change.
+  const paidAmount = totals.receivedBlank || (bill.paymentMode === "Cash" && totals.received >= totals.grand) ? null : String(totals.received);
+  await busy(button, async () => {
+    const invoice = await post<Invoice>("/invoices", {
+      customer_id: bill.customerId || null, customer_name: bill.customerName.trim(), customer_phone: bill.customerPhone,
+      customer_gstin: bill.customerGstin.trim().toUpperCase().replace(/\s/g, ""), customer_address: bill.customerAddress, save_customer_to_directory: bill.saveCustomer,
+      invoice_date: bill.date, due_date: bill.dueDate, po_number: bill.poNumber, po_date: bill.poDate,
+      contact_person: bill.contactPerson, place_of_supply: bill.placeOfSupply, waybill_no: bill.waybillNo, lr_no: bill.lrNo,
+      delivery_note: bill.deliveryNote, vehicle_no: bill.vehicleNo.toUpperCase(), shipping_method: bill.shippingMethod,
+      shipping_charge: bill.shippingCharge, shipping_gst_rate: bill.shippingGstRate, payment_mode: bill.paymentMode,
+      paid_amount: paidAmount, is_interstate: bill.interstate, notes: bill.notes,
+      items: state.cart.map(item => ({ product_id: item.product.id, quantity: item.quantity, discount_percent: item.discountPercent, description: invoiceNote(item), unit_price: item.rateOverride ?? null })),
+    });
+    state.invoice = invoice;
+    pos.lastSale = { invoice, change: totals.change };
+    resetBill();
+    await Promise.all([loadLookups(), api<RecordData>("/dashboard").then(data => { state.dashboard = data; })]).catch(() => undefined);
+    openModal("saved");
+  }, "Could not save the bill");
+}
+
+/** Billing click handling. Returns true when the click was handled. */
+function billingClick(target: HTMLElement): boolean {
+  const data = target.dataset;
+  if (data.closeModal) { closeModal(); return true; }
+  if (data.suggest) { addSuggested(n(data.suggest)); return true; }
+  if (data.addCard) { addProduct(n(data.addCard), 1); return true; }
+  if (data.cartStep) {
+    const index = n(data.cartStep), line = state.cart[index];
+    if (!line) return true;
+    const next = round2(line.quantity + n(data.delta));
+    if (next <= 0) state.cart.splice(index, 1);
+    else if (next > n(line.product.stock_qty)) toast(`Only ${qtyText(line.product, n(line.product.stock_qty))} in stock`, "error");
+    else line.quantity = next;
+    draw(); return true;
+  }
+  if (data.removeCart) { state.cart.splice(n(data.removeCart), 1); draw(); return true; }
+  if (data.noteToggle) {
+    const line = state.cart[n(data.noteToggle)];
+    if (!line) return true;
+    const open = Boolean(line.showNote) || line.rateOverride !== undefined || line.discountPercent > 0 || Boolean(line.description && !line.autoDesc);
+    line.showNote = !open;
+    draw();
+    if (line.showNote) field<HTMLInputElement>(`[data-rate="${data.noteToggle}"]`)?.select();
+    return true;
+  }
+  if (data.payMode) {
+    // Amounts typed for another mode (e.g. cash tendered) do not carry over.
+    if (state.bill.paymentMode !== data.payMode) state.bill.paidAmount = "";
+    state.bill.paymentMode = data.payMode;
+    draw(); return true;
+  }
+  if (data.tender) { state.bill.paidAmount = String(n(data.tender)); draw(); return true; }
+  if (data.productTab) { state.productTab = data.productTab as typeof state.productTab; draw(); return true; }
+  if (data.pickCustomer) { selectCustomer(data.pickCustomer); field<HTMLInputElement>("#bill-search")?.focus(); return true; }
+  if (data.resumeHeld) { resumeHeld(data.resumeHeld); return true; }
+  if (data.deleteHeld) { pos.held = pos.held.filter(item => item.id !== data.deleteHeld); writeJson(HELD_KEY, pos.held); draw(); return true; }
+  switch (target.id) {
+    case "complete-bill": void saveInvoice(target as HTMLButtonElement); return true;
+    case "hold-bill": holdBill(); return true;
+    case "clear-bill": if (window.confirm("Clear all items and customer details from this bill?")) { resetBill(); draw(); } return true;
+    case "clear-customer": selectCustomer(""); field<HTMLInputElement>("#cust-input")?.focus(); return true;
+    case "open-details": openModal("details"); return true;
+    case "open-held": openModal("held"); return true;
+    case "open-recent":
+      openModal("recent");
+      void api<RecordData>("/dashboard").then(data => { state.dashboard = data; if (pos.modal === "recent") draw(); }).catch(() => undefined);
+      return true;
+  }
+  return false;
+}
+
+function billingInput(target: HTMLInputElement): boolean {
+  const data = target.dataset;
+  if (data.bill && target.type !== "checkbox") {
+    (state.bill as Record<string, unknown>)[data.bill] = target.value;
+    if (["shippingCharge", "shippingGstRate", "paidAmount", "customerGstin"].includes(data.bill)) updateFooter(); else persistDraft();
+    return true;
+  }
+  if (data.desc) { const line = state.cart[n(data.desc)]; if (line) { line.description = target.value; line.autoDesc = false; } persistDraft(); return true; }
+  if (target.id === "bill-search") { state.billingQuery = target.value; pos.searchOpen = Boolean(target.value.trim()); pos.pick = pos.searchOpen ? 0 : -1; refreshGrid(); return true; }
+  if (target.id === "cust-input") {
+    state.bill.customerName = target.value;
+    state.bill.customerId = "";
+    pos.customerResults = true;
+    const results = field<HTMLDivElement>("#cust-results");
+    if (results) { results.innerHTML = customerResultsHtml(); results.hidden = !target.value.trim(); }
+    updateFooter();
+    return true;
+  }
+  return false;
+}
+
+function billingChange(target: HTMLInputElement): boolean {
+  const data = target.dataset;
+  if (data.bill === "saveCustomer") { state.bill.saveCustomer = target.checked; updateFooter(); return true; }
+  if (data.bill === "interstate") { state.bill.interstate = target.checked; draw(); return true; }
+  if (data.qty) {
+    const line = state.cart[n(data.qty)];
+    if (line) {
+      const value = round2(n(target.value));
+      if (value <= 0) state.cart.splice(n(data.qty), 1);
+      else line.quantity = value;
+    }
+    draw(); return true;
+  }
+  if (data.rate) {
+    const line = state.cart[n(data.rate)];
+    if (line) { const value = Math.max(round2(n(target.value)), 0); line.rateOverride = value === n(line.product.sale_price) ? undefined : value; }
+    draw(); return true;
+  }
+  if (data.disc) { const line = state.cart[n(data.disc)]; if (line) line.discountPercent = Math.min(Math.max(round2(n(target.value)), 0), 100); draw(); return true; }
+  return false;
+}
+
+function billingKeydown(event: KeyboardEvent): boolean {
+  const target = event.target as HTMLInputElement;
+  if (target.id === "bill-search") {
+    if (event.key === "ArrowDown") { event.preventDefault(); moveSuggest(1); return true; }
+    if (event.key === "ArrowUp") { event.preventDefault(); moveSuggest(-1); return true; }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const text = target.value.trim();
+      const barcode = text && state.products.find(product => product.barcode && product.barcode === text);
+      const picked = pos.searchOpen ? suggestions()[pos.pick] : undefined;
+      if (barcode) addSuggested(barcode.id);
+      else if (picked) addSuggested(picked.id);
+      else addFromSearch();
+      return true;
+    }
+    if (event.key === "Escape") {
+      if (pos.searchOpen) { closeSuggest(); return true; }
+      if (target.value) { target.value = ""; state.billingQuery = ""; refreshGrid(); return true; }
+    }
+    if (event.key === "Tab") closeSuggest();
+  }
+  if (target.id === "cust-input") {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const first = field<HTMLButtonElement>("#cust-results .cust-option");
+      if (first && !field<HTMLDivElement>("#cust-results")!.hidden) selectCustomer(first.dataset.pickCustomer!);
+      else { pos.customerResults = false; draw(); }
+      field<HTMLInputElement>("#bill-search")?.focus();
+      return true;
+    }
+    if (event.key === "Escape") { pos.customerResults = false; const results = field<HTMLDivElement>("#cust-results"); if (results) results.hidden = true; return true; }
+  }
+  if (target.dataset.qty !== undefined && event.key === "Enter") { event.preventDefault(); target.blur(); field<HTMLInputElement>("#bill-search")?.focus(); return true; }
+  if (target.id === "received" && event.key === "Enter") { event.preventDefault(); const save = field<HTMLButtonElement>("#complete-bill"); if (save && !save.disabled) void saveInvoice(save); return true; }
+  return false;
+}
+
+function billingShortcut(event: KeyboardEvent): void {
+  if (state.page !== "billing") return;
+  if (event.key === "Escape" && pos.modal) { event.preventDefault(); closeModal(); return; }
+  if (pos.modal) return;
+  const focus = (selector: string) => { const element = field<HTMLInputElement>(selector); element?.focus(); element?.select?.(); };
+  switch (event.key) {
+    case "F3": event.preventDefault(); if (selectedCustomer()) { selectCustomer(""); } focus("#cust-input"); break;
+    case "F4": event.preventDefault(); focus("#received"); break;
+    case "F8": event.preventDefault(); holdBill(); break;
+    case "F9": { event.preventDefault(); const save = field<HTMLButtonElement>("#complete-bill"); if (save && !save.disabled) void saveInvoice(save); else toast(billIssues()[0] || "Nothing to save", "error"); break; }
+  }
+}
+
+// ---------- purchase ----------
+function purchaseInput(key: keyof PurchaseForm, label: string, attrs = ""): string {
+  return `<label>${label}<input data-purchase="${key}" value="${escape(state.purchase[key])}" ${attrs}></label>`;
 }
 
 function purchasePage(): string {
-  const totals = state.purchaseLines.reduce((sum, line) => sum + line.quantity * line.unit_price * (1 + line.gst_rate / 100), 0);
-  return shell(`<div class="two-col purchase-grid"><section class="panel"><div class="panel-title"><div><h2>Purchase entry</h2><p>Stock increases when you save the vendor bill</p></div></div>
-    <form id="purchase-form"><div class="form-grid"><label>Vendor name<input id="vendor-name" required placeholder="Supplier / mill name"></label><label>Vendor GSTIN<input id="vendor-gstin" placeholder="33ABCDE1234F1Z5"></label><label>Bill date<input id="purchase-date" type="date" value="${today()}" required></label><label>Paid amount<input id="purchase-paid" type="number" min="0" step="0.01" value="0"></label></div>
-      <div class="add-purchase-line"><select id="purchase-product"><option value="">Select an existing product</option>${state.products.map(product => `<option value="${product.id}">${escape(product.name)} · ${escape(product.unit)}</option>`).join("")}</select><input id="purchase-qty" type="number" min="0.01" step="0.01" placeholder="Quantity"><input id="purchase-rate" type="number" min="0" step="0.01" placeholder="Purchase rate"><input id="purchase-gst" type="number" min="0" step="0.01" value="5" placeholder="GST %"><button type="button" id="add-purchase-line" class="secondary">Add line</button></div>
-      ${state.purchaseLines.length ? `<div class="table-wrap"><table><thead><tr><th>Product</th><th>Qty</th><th>Rate</th><th>GST</th><th class="right">Total</th><th></th></tr></thead><tbody>${state.purchaseLines.map((line, index) => `<tr><td><b>${escape(line.product.name)}</b></td><td>${number(line.quantity)} ${escape(line.product.unit)}</td><td>${rupees(line.unit_price)}</td><td>${number(line.gst_rate)}%</td><td class="right">${rupees(line.quantity * line.unit_price * (1 + line.gst_rate / 100))}</td><td><button type="button" class="icon-button danger" data-remove-purchase="${index}">×</button></td></tr>`).join("")}</tbody></table></div>` : empty("No purchase lines", "<p>Select a product and add the quantity received.</p>")}
-      <label>Notes<textarea id="purchase-notes" rows="2" placeholder="Optional purchase notes"></textarea></label><div class="submit-row"><strong>Purchase total: ${rupees(totals)}</strong><button class="primary" ${state.purchaseLines.length ? "" : "disabled"}>Save purchase & update stock</button></div></form></section>
-    <section class="info-card"><h2>New product?</h2><p>Create the product in Stock Management first, then return here to record its purchase and opening stock.</p><button class="secondary" data-page="stock">Open stock management</button><hr><h3>What this does</h3><p>Saving a purchase stores the vendor bill and adds each line's quantity to local stock. Nothing is sent online.</p></section></div>`, "Purchase Entry", "Record incoming stock and supplier bills");
+  const total = state.purchaseLines.reduce((sum, line) => sum + round2(line.quantity * line.unit_price * (1 + line.gst_rate / 100)), 0);
+  return `<div class="two-col purchase-grid"><section class="panel"><div class="panel-title"><div><h2>Purchase entry</h2><p>Stock increases when you save the supplier bill</p></div></div>
+    <form id="purchase-form"><div class="form-grid two">${purchaseInput("vendorName", "Vendor name", 'required placeholder="Supplier / mill name"')}${purchaseInput("vendorGstin", "Vendor GSTIN", 'maxlength="15" placeholder="33ABCDE1234F1Z5" class="upper"')}${purchaseInput("billDate", "Bill date", 'type="date" required')}${purchaseInput("paidAmount", "Paid amount", 'type="number" min="0" step="0.01"')}</div>
+      <div class="add-purchase-line"><select id="purchase-product" aria-label="Product"><option value="">Select product</option>${state.products.map(product => `<option value="${product.id}">${escape(product.name)} · ${escape(product.unit)}</option>`).join("")}</select><input id="purchase-qty" type="number" min="0.01" step="0.01" placeholder="Quantity" aria-label="Quantity"><input id="purchase-rate" type="number" min="0" step="0.01" placeholder="Rate" aria-label="Purchase rate"><input id="purchase-gst" type="number" min="0" step="0.01" value="5" placeholder="GST %" aria-label="GST percent"><button type="button" id="add-purchase-line" class="secondary">Add line</button></div>
+      ${state.purchaseLines.length ? `<div class="table-wrap"><table><thead><tr><th>Product</th><th>Qty</th><th>Rate</th><th>GST</th><th class="right">Total</th><th></th></tr></thead><tbody>${state.purchaseLines.map((line, index) => `<tr><td><b>${escape(line.product.name)}</b></td><td>${number(line.quantity)} ${escape(line.product.unit)}</td><td>${rupees(line.unit_price)}</td><td>${number(line.gst_rate)}%</td><td class="right">${rupees(line.quantity * line.unit_price * (1 + line.gst_rate / 100))}</td><td><button type="button" class="icon-button danger" data-remove-purchase="${index}" aria-label="Remove line">×</button></td></tr>`).join("")}</tbody></table></div>` : empty("No purchase lines", "<p>Select a product and add the quantity received.</p>")}
+      <label>Notes<textarea data-purchase="notes" rows="2" placeholder="Optional purchase notes">${escape(state.purchase.notes)}</textarea></label><div class="submit-row"><strong>Purchase total: ${rupees(total)}</strong><button class="primary" ${state.purchaseLines.length ? "" : "disabled"}>Save purchase & update stock</button></div></form></section>
+    <section class="info-card"><h2>New product?</h2><p>Create the product in Stock first, then return here to record its purchase.</p><button class="secondary" data-page="stock">Open stock</button><hr><h3>What this does</h3><p>Saving stores the supplier bill, adds each line's quantity to stock and updates the product's purchase price.</p></section></div>`;
 }
+
+function addPurchaseLine(): void {
+  const product = state.products.find(item => item.id === n(field<HTMLSelectElement>("#purchase-product")?.value));
+  const quantity = n(field<HTMLInputElement>("#purchase-qty")?.value);
+  const unitPrice = n(field<HTMLInputElement>("#purchase-rate")?.value);
+  const gstRate = n(field<HTMLInputElement>("#purchase-gst")?.value);
+  if (!product) return toast("Select a product", "error");
+  if (quantity <= 0) return toast("Enter a quantity greater than zero", "error");
+  if (unitPrice < 0 || gstRate < 0) return toast("Rate and GST cannot be negative", "error");
+  state.purchaseLines.push({ product, quantity, unit_price: unitPrice, gst_rate: gstRate });
+  draw();
+  field<HTMLSelectElement>("#purchase-product")?.focus();
+}
+
+// ---------- stock ----------
+const searchText = (...values: unknown[]) => escape(values.map(value => String(value ?? "")).join(" ").toLowerCase());
 
 function stockPage(): string {
-  return shell(`<div class="list-layout"><section class="panel"><div class="panel-title"><div><h2>Product catalogue</h2><p>${state.products.length} active products · Search by barcode, name or HSN</p></div><input id="stock-search" class="small-search" placeholder="Search products"></div>
-    <div class="table-wrap">${state.products.length ? `<table><thead><tr><th>Product / barcode</th><th>HSN</th><th>Stock</th><th>Reorder</th><th class="right">Purchase</th><th class="right">Sale</th></tr></thead><tbody>${state.products.map(product => `<tr class="${n(product.stock_qty) <= n(product.reorder_level) ? "low-row" : ""}"><td><b>${escape(product.name)}</b><small>${escape(product.barcode || "No barcode")}</small></td><td>${escape(product.hsn || "—")}</td><td>${number(product.stock_qty)} ${escape(product.unit)}</td><td>${number(product.reorder_level)}</td><td class="right">${rupees(product.purchase_price)}</td><td class="right">${rupees(product.sale_price)}</td></tr>`).join("")}</tbody></table>` : empty("No products added", "<p>Add your first rice or by-product below.</p>")}</div></section>
-    <section class="panel product-form"><div class="panel-title"><div><h2>Add product</h2><p>Set the barcode, GST and opening stock</p></div></div><form id="product-form"><div class="form-grid one"><label>Product name<input name="name" required placeholder="e.g. Ponni Rice 25 kg"></label><label>Barcode<input name="barcode" placeholder="Scan / type barcode"></label><label>HSN / SAC<input name="hsn" placeholder="e.g. 10063010"></label><div class="form-grid two"><label>Unit<select name="unit"><option>kg</option><option>bag</option><option>piece</option><option>quintal</option></select></label><label>Opening stock<input name="stock_qty" type="number" min="0" step="0.01" value="0"></label></div><div class="form-grid two"><label>Reorder level<input name="reorder_level" type="number" min="0" step="0.01" value="0"></label><label>Purchase price<input name="purchase_price" type="number" min="0" step="0.01" value="0"></label></div><label>Sale price (before GST)<input name="sale_price" required type="number" min="0" step="0.01"></label><div class="form-grid three"><label>CGST %<input name="cgst_rate" type="number" min="0" step="0.01" value="2.5"></label><label>SGST %<input name="sgst_rate" type="number" min="0" step="0.01" value="2.5"></label><label>IGST %<input name="igst_rate" type="number" min="0" step="0.01" value="5"></label></div></div><button class="primary wide">Add product</button></form></section></div>`, "Stock Management", "Maintain products, barcodes, prices and reorder levels");
+  const editing = state.products.find(product => product.id === state.editingProductId);
+  const p = (key: keyof Product, fallback: unknown = "") => escape(editing ? editing[key] ?? "" : fallback);
+  const unit = String(editing?.unit || "kg");
+  return `<div class="list-layout"><section class="panel"><div class="panel-title"><div><h2>Product catalogue</h2><p>${state.products.length} active products</p></div><input id="stock-search" class="small-search" placeholder="Search name, barcode, HSN" value="${escape(state.stockQuery)}"></div>
+    <div class="table-wrap">${state.products.length ? `<table id="stock-table"><thead><tr><th>Product / barcode</th><th>HSN</th><th>Stock</th><th>Reorder</th><th class="right">Purchase</th><th class="right">Sale</th><th></th></tr></thead><tbody>${state.products.map(product => `<tr data-search="${searchText(product.name, product.barcode, product.hsn)}" class="${n(product.stock_qty) <= n(product.reorder_level) ? "low-row" : ""} ${product.id === state.editingProductId ? "editing-row" : ""}"><td><b>${escape(product.name)}</b><small>${escape(product.barcode || "No barcode")}</small></td><td>${escape(product.hsn || "—")}</td><td>${number(product.stock_qty)} ${escape(product.unit)}</td><td>${number(product.reorder_level)}</td><td class="right">${rupees(product.purchase_price)}</td><td class="right">${rupees(product.sale_price)}</td><td class="right"><button class="text-button" data-edit-product="${product.id}">Edit</button></td></tr>`).join("")}</tbody></table>` : empty("No products yet", "<p>Add your first rice or by-product using the form.</p>")}</div></section>
+    <section class="panel product-form"><div class="panel-title"><div><h2>${editing ? "Edit product" : "Add product"}</h2><p>${editing ? `Editing ${escape(editing.name)}` : "Barcode, GST and opening stock"}</p></div>${editing ? `<button class="text-button" id="cancel-edit-product">Cancel</button>` : ""}</div><form id="product-form"><div class="form-grid one"><label>Product name<input name="name" required placeholder="e.g. Ponni Rice 25 kg" value="${p("name")}"></label><label>Barcode<input name="barcode" placeholder="Scan / type barcode" value="${p("barcode")}"></label><label>HSN / SAC<input name="hsn" placeholder="e.g. 10063010" value="${p("hsn")}"></label><div class="form-grid two"><label>Sold as<select name="unit">${options(Array.from(new Set(["bag", "kg", "pack", "pcs", "quintal", unit])), unit)}</select></label><label>Bag size (kg)<input name="bag_size" type="number" min="0" step="0.01" placeholder="e.g. 25 — only for bags" value="${editing ? escape(n(editing.bag_size) || bagSize(editing) || "") : ""}"></label></div><div class="form-grid two"><label>${editing ? "Current stock" : "Opening stock"}<input name="stock_qty" type="number" min="0" step="0.01" value="${p("stock_qty", 0)}"></label></div><div class="form-grid two"><label>Reorder level<input name="reorder_level" type="number" min="0" step="0.01" value="${p("reorder_level", 0)}"></label><label>Purchase price<input name="purchase_price" type="number" min="0" step="0.01" value="${p("purchase_price", 0)}"></label></div><label>Sale price (before GST)<input name="sale_price" required type="number" min="0" step="0.01" value="${p("sale_price")}"></label><div class="form-grid three"><label>CGST %<input name="cgst_rate" type="number" min="0" step="0.01" value="${p("cgst_rate", 2.5)}"></label><label>SGST %<input name="sgst_rate" type="number" min="0" step="0.01" value="${p("sgst_rate", 2.5)}"></label><label>IGST %<input name="igst_rate" type="number" min="0" step="0.01" value="${p("igst_rate", 5)}"></label></div></div><button class="primary wide">${editing ? "Save changes" : "Add product"}</button></form></section></div>`;
 }
 
+// ---------- customers ----------
 function customersPage(): string {
-  return shell(`<div class="list-layout"><section class="panel"><div class="panel-title"><div><h2>Customer directory</h2><p>Customer GST details and current receivables</p></div><input id="customer-search" class="small-search" placeholder="Search customer"></div><div class="table-wrap">${state.customers.length ? `<table><thead><tr><th>Customer</th><th>Phone</th><th>GSTIN</th><th>State</th><th class="right">Outstanding</th></tr></thead><tbody>${state.customers.map(customer => `<tr><td><b>${escape(customer.name)}</b><small>${escape(customer.code)}</small></td><td>${escape(customer.phone || "—")}</td><td>${escape(customer.gstin || "—")}</td><td>${escape(customer.state || "—")}</td><td class="right ${n(customer.outstanding) ? "due" : ""}">${rupees(customer.outstanding)}</td></tr>`).join("")}</tbody></table>` : empty("No customers yet", "<p>Add a customer below or choose cash customer while billing.</p>")}</div></section>
-    <section class="panel customer-form"><div class="panel-title"><div><h2>Add customer</h2><p>Keep GST data ready for B2B invoices</p></div></div><form id="customer-form"><div class="form-grid one"><label>Customer / company name<input name="name" required></label><label>Mobile number<input name="phone" inputmode="tel"></label><label>GSTIN<input name="gstin" maxlength="15" placeholder="Optional for B2C"></label><label>Address<textarea name="address" rows="2"></textarea></label><label>State<input name="state" value="Tamil Nadu"></label><label>Credit limit<input name="credit_limit" type="number" min="0" step="0.01" value="0"></label></div><button class="primary wide">Add customer</button></form></section></div>`, "Customer Management", "Manage buyer details, GSTINs, credit limits and dues");
+  const editing = state.customers.find(customer => customer.id === state.editingCustomerId);
+  const c = (key: keyof Customer, fallback: unknown = "") => escape(editing ? editing[key] ?? "" : fallback);
+  return `<div class="list-layout"><section class="panel"><div class="panel-title"><div><h2>Customer directory</h2><p>${state.customers.length} customers</p></div><input id="customer-search" class="small-search" placeholder="Search name, phone, GSTIN" value="${escape(state.customerQuery)}"></div><div class="table-wrap">${state.customers.length ? `<table id="customer-table"><thead><tr><th>Customer</th><th>Phone</th><th>GSTIN</th><th>State</th><th class="right">Credit limit</th><th class="right">Outstanding</th><th></th></tr></thead><tbody>${state.customers.map(customer => `<tr data-search="${searchText(customer.name, customer.code, customer.phone, customer.gstin, customer.state)}" class="${customer.id === state.editingCustomerId ? "editing-row" : ""}"><td><b>${escape(customer.name)}</b><small>${escape(customer.code)}</small></td><td>${escape(customer.phone || "—")}</td><td>${escape(customer.gstin || "—")}</td><td>${escape(customer.state || "—")}</td><td class="right">${n(customer.credit_limit) ? rupees(customer.credit_limit) : "—"}</td><td class="right ${n(customer.outstanding) ? "due" : ""}">${rupees(customer.outstanding)}</td><td class="right"><button class="text-button" data-edit-customer="${customer.id}">Edit</button></td></tr>`).join("")}</tbody></table>` : empty("No customers yet", "<p>Add a customer with the form, or they are saved automatically when billing.</p>")}</div></section>
+    <section class="panel customer-form"><div class="panel-title"><div><h2>${editing ? "Edit customer" : "Add customer"}</h2><p>${editing ? escape(editing.code) : "Keep GST data ready for B2B invoices"}</p></div>${editing ? `<button class="text-button" id="cancel-edit-customer">Cancel</button>` : ""}</div><form id="customer-form"><div class="form-grid one"><label>Customer / company name<input name="name" required value="${c("name")}"></label><label>Mobile number<input name="phone" inputmode="tel" value="${c("phone")}"></label><label>GSTIN<input name="gstin" maxlength="15" class="upper" placeholder="Optional for B2C" value="${c("gstin")}"></label><label>Address<textarea name="address" rows="2">${c("address")}</textarea></label><label>State<input name="state" value="${c("state", state.settings?.state || "Tamil Nadu")}"></label><label>Credit limit <small>(0 = no limit)</small><input name="credit_limit" type="number" min="0" step="0.01" value="${c("credit_limit", 0)}"></label></div><button class="primary wide">${editing ? "Save changes" : "Add customer"}</button></form></section></div>`;
 }
 
+function applyTableFilter(tableId: string, query: string): void {
+  const text = query.trim().toLowerCase();
+  document.querySelectorAll<HTMLTableRowElement>(`#${tableId} tbody tr`).forEach(row => { row.hidden = Boolean(text) && !(row.dataset.search || "").includes(text); });
+}
+
+// ---------- payments ----------
 function paymentsPage(): string {
-  return shell(`<div class="list-layout"><section class="panel"><div class="panel-title"><div><h2>Payment history</h2><p>Collections recorded against customer receivables</p></div></div><div id="payment-table">Loading payments…</div></section>
-  <section class="panel customer-form"><div class="panel-title"><div><h2>Record payment</h2><p>Reduces the selected customer's outstanding balance</p></div></div><form id="payment-form"><div class="form-grid one"><label>Customer<select name="customer_id" required><option value="">Select customer</option>${state.customers.filter(customer => n(customer.outstanding) > 0).map(customer => `<option value="${customer.id}">${escape(customer.name)} · Due ${rupees(customer.outstanding)}</option>`).join("")}</select></label><label>Payment date<input name="payment_date" type="date" value="${today()}"></label><label>Amount<input name="amount" required type="number" min="0.01" step="0.01"></label><label>Payment mode<select name="payment_mode"><option>Cash</option><option>UPI</option><option>Bank Transfer</option><option>Card</option></select></label><label>Reference no.<input name="reference_no" placeholder="UPI / bank ref"></label><label>Notes<textarea name="notes" rows="2"></textarea></label></div><button class="primary wide">Record payment</button></form></section></div>`, "Payment Tracking", "Track collections and keep customer dues accurate");
+  const payments = state.payments;
+  const dueCustomers = state.customers.filter(customer => n(customer.outstanding) > 0);
+  return `<div class="list-layout"><section class="panel"><div class="panel-title"><div><h2>Payment history</h2><p>Collections and bill payments</p></div></div>${!payments ? loadingBlock() : payments.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Customer</th><th>Mode</th><th>Reference</th><th class="right">Amount</th></tr></thead><tbody>${payments.map(payment => `<tr><td>${escape(payment.payment_date)}</td><td><b>${escape(payment.customer_name)}</b><small>${escape(payment.notes || "")}</small></td><td>${escape(payment.payment_mode)}</td><td>${escape(payment.reference_no || "—")}</td><td class="right"><b>${rupees(payment.amount)}</b></td></tr>`).join("")}</tbody></table></div>` : empty("No payments recorded yet")}</section>
+  <section class="panel customer-form"><div class="panel-title"><div><h2>Record payment</h2><p>Reduces the customer's outstanding balance</p></div></div>${dueCustomers.length ? `<form id="payment-form"><div class="form-grid one"><label>Customer<select name="customer_id" id="payment-customer" required><option value="">Select customer</option>${dueCustomers.map(customer => `<option value="${customer.id}">${escape(customer.name)} · Due ${rupees(customer.outstanding)}</option>`).join("")}</select></label><label>Payment date<input name="payment_date" type="date" value="${today()}" required></label><label>Amount<input name="amount" id="payment-amount" required type="number" min="0.01" step="0.01"></label><label>Payment mode<select name="payment_mode">${options(["Cash", "UPI", "Bank Transfer", "Card"], "Cash")}</select></label><label>Reference no.<input name="reference_no" placeholder="UPI / bank ref"></label><label>Notes<textarea name="notes" rows="2"></textarea></label></div><button class="primary wide">Record payment</button></form>` : `<div class="healthy">✓ No customer has an outstanding balance.</div>`}</section></div>`;
 }
 
-function reportsPage(data?: RecordData): string {
-  const report = data || { sales: {}, purchases: {}, payments: {}, receivable: {}, gst: [], invoices: [] };
-  const gstRows = report.gst as RecordData[];
-  const invoiceRows = report.invoices as RecordData[];
-  return shell(`<section class="panel report-filter"><form id="report-form"><label>From<input id="report-from" type="date" value="${state.reportFrom}"></label><label>To<input id="report-to" type="date" value="${state.reportTo}"></label><button class="secondary">Apply period</button><button type="button" id="export-report" class="secondary" ${invoiceRows.length ? "" : "disabled"}>Export sales CSV</button></form></section>
-    <div class="stats-grid report-stats">${stat("Taxable sales", rupees((report.sales as RecordData).taxable), `${(report.sales as RecordData).invoices || 0} invoices`, "teal")}${stat("GST collected", rupees((report.sales as RecordData).gst), "CGST + SGST + IGST", "blue")}${stat("Purchase value", rupees((report.purchases as RecordData).total), `${(report.purchases as RecordData).bills || 0} vendor bills`, "orange")}${stat("Receivable", rupees((report.receivable as RecordData).total), `Payments in range: ${rupees((report.payments as RecordData).total)}`, "red")}</div>
-    <div class="two-col"><section class="panel"><div class="panel-title"><div><h2>GST summary by HSN</h2><p>For the selected sales period</p></div></div>${gstRows.length ? `<div class="table-wrap"><table><thead><tr><th>HSN</th><th class="right">Taxable</th><th class="right">CGST</th><th class="right">SGST</th><th class="right">IGST</th></tr></thead><tbody>${gstRows.map(row => `<tr><td>${escape(row.hsn || "—")}</td><td class="right">${rupees(row.taxable_value)}</td><td class="right">${rupees(row.cgst)}</td><td class="right">${rupees(row.sgst)}</td><td class="right">${rupees(row.igst)}</td></tr>`).join("")}</tbody></table></div>` : empty("No GST sales in this period")}</section>
-    <section class="panel"><div class="panel-title"><div><h2>Sales register</h2><p>Latest invoices in the period</p></div></div>${invoiceRows.length ? `<div class="table-wrap short"><table><thead><tr><th>Invoice</th><th>Customer</th><th class="right">Total</th><th></th></tr></thead><tbody>${invoiceRows.slice(0, 10).map(row => `<tr><td><b>${escape(row.invoice_no)}</b><small>${escape(row.invoice_date)}</small></td><td>${escape(row.customer_name)}</td><td class="right">${rupees(row.grand_total)}</td><td class="right"><button class="text-button" data-print-a4="${row.id}">A4</button></td></tr>`).join("")}</tbody></table></div>` : empty("No invoices in this period")}</section></div>`, "Reports", "Sales, GST and collection reports from your local database");
-}
-
-function backupPage(drives: Array<RecordData> = []): string {
-  return shell(`<div class="backup-layout"><section class="panel backup-hero"><div class="shield">⌁</div><div><h2>Encrypted USB backup</h2><p>Your database is saved as an encrypted <b>.rmbk</b> file on a removable drive. It can be restored only through this POS using the backup password.</p><ul><li>Automatic SQLite consistency check before backup</li><li>AES-authenticated encrypted container</li><li>Restore keeps a safety copy of the current database</li></ul></div></section>
-  <div class="two-col"><section class="panel"><div class="panel-title"><div><h2>Create USB backup</h2><p>Plug in a pen drive, then refresh the list.</p></div><button id="refresh-drives" class="text-button">Refresh</button></div><form id="backup-form"><label>Detected USB drive<select id="backup-drive" required><option value="">Select removable drive</option>${drives.map(drive => `<option value="${escape(drive.path)}">${escape(drive.label)} — ${escape(drive.path)}</option>`).join("")}</select></label><label>Backup password<input id="backup-password" required type="password" minlength="8" placeholder="At least 8 characters"></label><label>Confirm password<input id="backup-confirm" required type="password" minlength="8"></label><button class="primary wide">Create encrypted backup</button></form>${drives.length ? "" : `<p class="notice">No removable drive detected. Insert a USB drive and press Refresh.</p>`}</section>
-  <section class="panel"><div class="panel-title"><div><h2>Restore backup</h2><p>Replaces local data after creating a safety copy.</p></div></div><form id="restore-form"><label>Backup file path<input id="restore-file" required placeholder="E:\\RajamaniPOS-YYYYMMDD-HHMMSS.rmbk"></label><label>Backup password<input id="restore-password" required type="password"></label><button class="danger-button wide">Restore encrypted backup</button></form><p class="notice">Restore only when no billing is in progress. The current database is copied safely before replacement.</p></section></div></div>`, "USB Backup & Restore", "Keep a secure, portable copy of your local POS data");
-}
-
-function settingsPage(settings: RecordData): string {
-  return shell(`<div class="settings-wrap"><section class="panel settings-form"><div class="panel-title"><div><h2>Business profile</h2><p>This appears on GST invoices and printed bills</p></div></div><form id="settings-form"><div class="form-grid two"><label>Business name<input name="business_name" required value="${escape(settings.business_name)}"></label><label>Tagline <small>(shown under logo)</small><input name="tagline" placeholder="e.g. QUALITY RICE & AGRO PRODUCTS" value="${escape(settings.tagline)}"></label></div><div class="form-grid three"><label>Phone<input name="phone" value="${escape(settings.phone)}"></label><label>Email<input name="email" type="email" placeholder="billing@ricemill.in" value="${escape(settings.email)}"></label><label>Website<input name="website" placeholder="ricemill.in" value="${escape(settings.website)}"></label></div><label>Address<textarea name="address" rows="2">${escape(settings.address)}</textarea></label><div class="form-grid three"><label>GSTIN<input name="gstin" maxlength="15" value="${escape(settings.gstin)}"></label><label>State<input name="state" value="${escape(settings.state)}"></label><label>State code<input name="state_code" value="${escape(settings.state_code)}"></label></div><div class="form-grid two"><label>Financial year<input name="fiscal_year" value="${escape(settings.fiscal_year)}"></label><label>Invoice prefix<input name="invoice_prefix" value="${escape(settings.invoice_prefix)}"></label></div><label>Default invoice note / terms<textarea name="invoice_terms" rows="2" placeholder="Default note printed at the bottom of A4 invoices">${escape(settings.invoice_terms)}</textarea></label><button class="primary">Save business profile</button></form></section><section class="info-card"><h2>Printer setup</h2><p>Connect the 3-inch thermal printer and A4 printer in Windows Settings. When you print a completed bill, select the correct printer in the native print dialog.</p><hr><h3>Data location</h3><p>On Windows, the encrypted local database resides under <code>%LOCALAPPDATA%\RajamaniRiceMillPOS</code>. Use USB Backup rather than copying live database files.</p></section></div>`, "Settings", "Configure your business information and invoice numbering");
-}
-
-async function render(): Promise<void> {
-  try {
-    let html = "";
-    if (state.page === "dashboard") html = await dashboardPage();
-    else if (state.page === "billing") { await loadLookups(); html = billingPage(); }
-    else if (state.page === "purchase") { await loadLookups(); html = purchasePage(); }
-    else if (state.page === "stock") { await loadLookups(); html = stockPage(); }
-    else if (state.page === "customers") { await loadLookups(); html = customersPage(); }
-    else if (state.page === "payments") { await loadLookups(); html = paymentsPage(); }
-    else if (state.page === "reports") { html = reportsPage(await api<RecordData>(`/reports?from=${state.reportFrom}&to=${state.reportTo}`)); }
-    else if (state.page === "backup") { html = backupPage(await api<Array<RecordData>>("/backup/drives")); }
-    else html = settingsPage(await api<RecordData>("/settings"));
-    app.innerHTML = html;
-    bind();
-    if (state.page === "payments") void renderPayments();
-  } catch (error) {
-    const startCommand = navigator.userAgent.includes("Windows") ? "py -3 backend\\app.py" : "python3 backend/app.py";
-    app.innerHTML = `<main class="connection-error"><div class="brand-mark">R</div><h1>Local POS service is not running</h1><p>${escape(error instanceof Error ? error.message : error)}</p><code>${startCommand}</code><button class="primary" id="retry">Retry connection</button></main>`;
-    input<HTMLButtonElement>("retry").onclick = () => void render();
-  }
-}
-
-function addProduct(id: number): void {
-  const product = state.products.find(item => item.id === id);
-  if (!product) return;
-  const existing = state.cart.find(item => item.product.id === id);
-  if (existing) existing.quantity += 1; else state.cart.push({ product, quantity: 1, discountPercent: 0, description: "" });
-  state.billingQuery = "";
-  state.invoice = undefined;
-  void render();
-}
-
-function formData(form: HTMLFormElement): RecordData {
-  return Object.fromEntries(new FormData(form).entries());
-}
-
-function bind(): void {
-  document.querySelectorAll<HTMLButtonElement>("[data-page]").forEach(button => button.onclick = () => { state.page = button.dataset.page as Page; void render(); });
-  document.querySelectorAll<HTMLButtonElement>("[data-print-a4]").forEach(button => button.onclick = () => void printInvoiceById(n(button.dataset.printA4), "a4"));
-  document.querySelectorAll<HTMLButtonElement>("[data-add-product]").forEach(button => button.onclick = () => addProduct(n(button.dataset.addProduct)));
-  document.querySelectorAll<HTMLButtonElement>("[data-remove-cart]").forEach(button => button.onclick = () => { state.cart.splice(n(button.dataset.removeCart), 1); state.invoice = undefined; void render(); });
-  document.querySelectorAll<HTMLInputElement>("[data-qty]").forEach(field => field.onchange = () => { const line = state.cart[n(field.dataset.qty)]; if (line) line.quantity = Math.max(0.01, n(field.value)); state.invoice = undefined; void render(); });
-  document.querySelectorAll<HTMLInputElement>("[data-disc]").forEach(field => field.onchange = () => { const line = state.cart[n(field.dataset.disc)]; if (line) line.discountPercent = Math.min(Math.max(n(field.value), 0), 100); state.invoice = undefined; void render(); });
-  document.querySelectorAll<HTMLInputElement>("[data-desc]").forEach(field => field.oninput = () => { const line = state.cart[n(field.dataset.desc)]; if (line) line.description = field.value; });
-
-  const search = document.querySelector<HTMLInputElement>("#bill-search");
-  if (search) {
-    search.oninput = () => { state.billingQuery = search.value; const region = document.querySelector(".product-suggestions"); if (region) { const matches = state.products.filter(product => `${product.name} ${product.barcode} ${product.hsn}`.toLowerCase().includes(search.value.toLowerCase())).slice(0, 8); region.innerHTML = matches.map(product => `<button class="product-pick" data-add-product="${product.id}"><span>${escape(product.name)}</span><small>${escape(product.barcode || "No barcode")} · ${number(product.stock_qty)} ${escape(product.unit)}</small><b>${rupees(product.sale_price)}</b></button>`).join("") || `<p class="muted">No matching product.</p>`; region.querySelectorAll<HTMLButtonElement>("[data-add-product]").forEach(button => button.onclick = () => addProduct(n(button.dataset.addProduct))); } };
-    search.onkeydown = event => { if (event.key === "Enter") { event.preventDefault(); const exact = state.products.find(product => product.barcode === search.value.trim()) || state.products.find(product => product.name.toLowerCase().includes(search.value.toLowerCase())); if (exact) addProduct(exact.id); else toast("No matching barcode or product"); } };
-    input<HTMLButtonElement>("add-first").onclick = () => { const product = state.products.find(item => `${item.name} ${item.barcode} ${item.hsn}`.toLowerCase().includes(search.value.toLowerCase())); if (product) addProduct(product.id); else toast("Choose a product first"); };
-  }
-  const billCustomer = document.querySelector<HTMLSelectElement>("#bill-customer");
-  if (billCustomer) billCustomer.onchange = () => {
-    state.billingCustomerId = billCustomer.value;
-    const selected = state.customers.find(customer => String(customer.id) === billCustomer.value);
-    if (selected) {
-      state.billingCustomerName = selected.name;
-      state.billingCustomerPhone = selected.phone;
-      state.billingCustomerGstin = selected.gstin || "";
-      state.billingCustomerAddress = selected.address || "";
-      state.billingPlaceOfSupply = selected.state || "";
-    } else {
-      state.billingCustomerName = "";
-      state.billingCustomerPhone = "";
-      state.billingCustomerGstin = "";
-      state.billingCustomerAddress = "";
-      state.billingPlaceOfSupply = "";
-    }
-    void render();
-  };
-  const bindVal = (id: string, onChange: (value: string) => void, rerender = false) => {
-    const field = document.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`);
-    if (!field) return;
-    const eventName = field.type === "date" || field.tagName === "SELECT" ? "onchange" : "oninput";
-    field[eventName] = () => { onChange(field.value); if (rerender) void render(); };
-  };
-  bindVal("bill-customer-name", v => { state.billingCustomerName = v; });
-  bindVal("bill-customer-phone", v => { state.billingCustomerPhone = v; });
-  bindVal("bill-customer-gstin", v => { state.billingCustomerGstin = v; });
-  bindVal("bill-customer-address", v => { state.billingCustomerAddress = v; });
-  const saveCustCheck = document.querySelector<HTMLInputElement>("#bill-save-customer");
-  if (saveCustCheck) saveCustCheck.onchange = () => { state.billingSaveCustomer = saveCustCheck.checked; };
-  bindVal("bill-date", v => { state.billingDate = v; });
-  bindVal("bill-due-date", v => { state.billingDueDate = v; });
-  bindVal("bill-po-number", v => { state.billingPoNumber = v; });
-  bindVal("bill-po-date", v => { state.billingPoDate = v; });
-  bindVal("bill-contact-person", v => { state.billingContactPerson = v; });
-  bindVal("bill-place-supply", v => { state.billingPlaceOfSupply = v; });
-  bindVal("bill-shipping-method", v => { state.billingShippingMethod = v; });
-  bindVal("bill-waybill", v => { state.billingWaybillNo = v; });
-  bindVal("bill-lr", v => { state.billingLrNo = v; });
-  bindVal("bill-delivery-note", v => { state.billingDeliveryNote = v; });
-  bindVal("bill-vehicle", v => { state.billingVehicleNo = v; });
-  bindVal("bill-shipping-charge", v => { state.billingShippingCharge = v; }, true);
-  bindVal("bill-shipping-gst", v => { state.billingShippingGstRate = v; }, true);
-  bindVal("bill-payment", v => { state.billingPaymentMode = v; });
-  bindVal("bill-paid", v => { state.billingPaidAmount = v; });
-  bindVal("bill-notes", v => { state.billingNotes = v; });
-  const complete = document.querySelector<HTMLButtonElement>("#complete-bill");
-  const interstateCheck = document.querySelector<HTMLInputElement>("#bill-interstate");
-  if (interstateCheck) interstateCheck.onchange = () => { state.billingInterstate = interstateCheck.checked; void render(); };
-  if (complete) complete.onclick = async () => {
-    try {
-      const invoice = await api<Invoice>("/invoices", { method: "POST", body: JSON.stringify({
-        customer_id: state.billingCustomerId || null,
-        customer_name: state.billingCustomerName,
-        customer_phone: state.billingCustomerPhone,
-        customer_gstin: state.billingCustomerGstin,
-        customer_address: state.billingCustomerAddress,
-        save_customer_to_directory: state.billingSaveCustomer,
-        invoice_date: state.billingDate,
-        due_date: state.billingDueDate,
-        po_number: state.billingPoNumber,
-        po_date: state.billingPoDate,
-        contact_person: state.billingContactPerson,
-        place_of_supply: state.billingPlaceOfSupply,
-        waybill_no: state.billingWaybillNo,
-        lr_no: state.billingLrNo,
-        delivery_note: state.billingDeliveryNote,
-        vehicle_no: state.billingVehicleNo,
-        shipping_method: state.billingShippingMethod,
-        shipping_charge: state.billingShippingCharge,
-        shipping_gst_rate: state.billingShippingGstRate,
-        payment_mode: state.billingPaymentMode,
-        paid_amount: state.billingPaidAmount,
-        is_interstate: state.billingInterstate,
-        notes: state.billingNotes,
-        items: state.cart.map(item => ({ product_id: item.product.id, quantity: item.quantity, discount_percent: item.discountPercent, description: item.description })),
-      }) });
-      state.invoice = invoice;
-      state.cart = [];
-      state.billingInterstate = false;
-      state.billingCustomerId = "";
-      state.billingCustomerName = "";
-      state.billingCustomerPhone = "";
-      state.billingCustomerGstin = "";
-      state.billingCustomerAddress = "";
-      state.billingSaveCustomer = true;
-      state.billingDate = today();
-      state.billingDueDate = "";
-      state.billingPoNumber = "";
-      state.billingPoDate = "";
-      state.billingContactPerson = "";
-      state.billingPlaceOfSupply = "";
-      state.billingWaybillNo = "";
-      state.billingLrNo = "";
-      state.billingDeliveryNote = "";
-      state.billingVehicleNo = "";
-      state.billingShippingMethod = "";
-      state.billingShippingCharge = "0";
-      state.billingShippingGstRate = "0";
-      state.billingPaymentMode = "Cash";
-      state.billingPaidAmount = "0";
-      state.billingNotes = "";
-      toast(`Invoice ${invoice.invoice_no} saved successfully`);
-      void render();
-    } catch (error) { toast(error instanceof Error ? error.message : "Could not save invoice"); }
-  };
-  document.querySelector<HTMLButtonElement>("#print-thermal")?.addEventListener("click", () => state.invoice && printInvoice(state.invoice, "thermal"));
-  document.querySelector<HTMLButtonElement>("#print-a4")?.addEventListener("click", () => state.invoice && printInvoice(state.invoice, "a4"));
-
-  const productForm = document.querySelector<HTMLFormElement>("#product-form");
-  if (productForm) productForm.onsubmit = async event => { event.preventDefault(); try { await api<Product>("/products", { method: "POST", body: JSON.stringify(formData(productForm)) }); toast("Product added"); void render(); } catch (error) { toast(error instanceof Error ? error.message : "Could not add product"); } };
-  const customerForm = document.querySelector<HTMLFormElement>("#customer-form");
-  if (customerForm) customerForm.onsubmit = async event => { event.preventDefault(); try { await api<Customer>("/customers", { method: "POST", body: JSON.stringify(formData(customerForm)) }); toast("Customer added"); void render(); } catch (error) { toast(error instanceof Error ? error.message : "Could not add customer"); } };
-  bindFilter("stock-search", "products"); bindFilter("customer-search", "customers");
-
-  input<HTMLButtonElement>("add-purchase-line")?.addEventListener("click", () => { const product = state.products.find(item => item.id === n(input<HTMLSelectElement>("purchase-product").value)); const quantity = n(input<HTMLInputElement>("purchase-qty").value); const unitPrice = n(input<HTMLInputElement>("purchase-rate").value); if (!product || quantity <= 0) return toast("Select a product and quantity"); state.purchaseLines.push({ product, quantity, unit_price: unitPrice, gst_rate: n(input<HTMLInputElement>("purchase-gst").value) }); void render(); });
-  document.querySelectorAll<HTMLButtonElement>("[data-remove-purchase]").forEach(button => button.onclick = () => { state.purchaseLines.splice(n(button.dataset.removePurchase), 1); void render(); });
-  const purchaseForm = document.querySelector<HTMLFormElement>("#purchase-form");
-  if (purchaseForm) purchaseForm.onsubmit = async event => { event.preventDefault(); try { const fields = formData(purchaseForm); await api("/purchases", { method: "POST", body: JSON.stringify({ ...fields, items: state.purchaseLines.map(line => ({ product_id: line.product.id, product_name: line.product.name, quantity: line.quantity, unit_price: line.unit_price, gst_rate: line.gst_rate })) }) }); state.purchaseLines = []; toast("Purchase saved and stock updated"); void render(); } catch (error) { toast(error instanceof Error ? error.message : "Could not save purchase"); } };
-
-  const paymentForm = document.querySelector<HTMLFormElement>("#payment-form");
-  if (paymentForm) paymentForm.onsubmit = async event => { event.preventDefault(); try { await api("/payments", { method: "POST", body: JSON.stringify(formData(paymentForm)) }); toast("Payment recorded"); void render(); } catch (error) { toast(error instanceof Error ? error.message : "Could not record payment"); } };
-  const reportForm = document.querySelector<HTMLFormElement>("#report-form");
-  if (reportForm) reportForm.onsubmit = event => { event.preventDefault(); state.reportFrom = input<HTMLInputElement>("report-from").value; state.reportTo = input<HTMLInputElement>("report-to").value; void render(); };
-  input<HTMLButtonElement>("export-report")?.addEventListener("click", () => void exportSalesCsv());
-  input<HTMLButtonElement>("refresh-drives")?.addEventListener("click", () => void render());
-  const backupForm = document.querySelector<HTMLFormElement>("#backup-form");
-  if (backupForm) backupForm.onsubmit = async event => { event.preventDefault(); const password = input<HTMLInputElement>("backup-password").value; if (password !== input<HTMLInputElement>("backup-confirm").value) return toast("Backup passwords do not match"); try { const result = await api<RecordData>("/backup/create", { method: "POST", body: JSON.stringify({ drive_path: input<HTMLSelectElement>("backup-drive").value, password }) }); toast(`Encrypted backup created: ${result.file}`); } catch (error) { toast(error instanceof Error ? error.message : "Could not create backup"); } };
-  const restoreForm = document.querySelector<HTMLFormElement>("#restore-form");
-  if (restoreForm) restoreForm.onsubmit = async event => { event.preventDefault(); if (!window.confirm("Restore will replace the currently active local database. Continue?")) return; try { await api("/backup/restore", { method: "POST", body: JSON.stringify({ backup_file: input<HTMLInputElement>("restore-file").value, password: input<HTMLInputElement>("restore-password").value }) }); toast("Backup restored. Restart the app before billing."); } catch (error) { toast(error instanceof Error ? error.message : "Could not restore backup"); } };
-  const settingsForm = document.querySelector<HTMLFormElement>("#settings-form");
-  if (settingsForm) settingsForm.onsubmit = async event => { event.preventDefault(); try { await api("/settings", { method: "POST", body: JSON.stringify(formData(settingsForm)) }); toast("Business profile saved"); } catch (error) { toast(error instanceof Error ? error.message : "Could not save settings"); } };
-}
-
-function bindFilter(id: string, kind: "products" | "customers"): void {
-  const field = document.querySelector<HTMLInputElement>(`#${id}`);
-  if (!field) return;
-  field.oninput = () => { const text = field.value.toLowerCase(); document.querySelectorAll<HTMLTableRowElement>("tbody tr").forEach(row => { row.hidden = !row.innerText.toLowerCase().includes(text); }); };
-}
-
-async function renderPayments(): Promise<void> {
-  try {
-    const payments = await api<RecordData[]>("/payments");
-    const holder = document.querySelector<HTMLDivElement>("#payment-table");
-    if (!holder) return;
-    holder.innerHTML = payments.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Customer</th><th>Mode</th><th>Reference</th><th class="right">Amount</th></tr></thead><tbody>${payments.map(payment => `<tr><td>${escape(payment.payment_date)}</td><td><b>${escape(payment.customer_name)}</b></td><td>${escape(payment.payment_mode)}</td><td>${escape(payment.reference_no || "—")}</td><td class="right"><b>${rupees(payment.amount)}</b></td></tr>`).join("")}</tbody></table></div>` : empty("No payments recorded yet");
-  } catch (error) { toast(error instanceof Error ? error.message : "Could not load payments"); }
+// ---------- reports ----------
+function reportsPage(): string {
+  const report = state.report;
+  const filter = `<section class="panel report-filter"><form id="report-form"><label>From<input id="report-from" type="date" value="${state.reportFrom}" required></label><label>To<input id="report-to" type="date" value="${state.reportTo}" required></label><button class="secondary">Apply</button><button type="button" class="text-button" data-range="today">Today</button><button type="button" class="text-button" data-range="month">This month</button><span class="spacer"></span><button type="button" id="export-report" class="secondary" ${(report?.invoices as RecordData[] | undefined)?.length ? "" : "disabled"}>Export sales CSV</button></form></section>`;
+  if (!report) return filter + loadingBlock();
+  const gstRows = (report.gst || []) as RecordData[];
+  const invoiceRows = (report.invoices || []) as RecordData[];
+  const sales = (report.sales || {}) as RecordData, purchases = (report.purchases || {}) as RecordData, payments = (report.payments || {}) as RecordData, receivable = (report.receivable || {}) as RecordData;
+  return `${filter}
+    <div class="stats-grid report-stats">${stat("Taxable sales", rupees(sales.taxable), `${n(sales.invoices)} invoices · ${rupees(sales.total)} incl. GST`, "teal")}${stat("GST collected", rupees(sales.gst), "CGST + SGST + IGST", "blue")}${stat("Purchases", rupees(purchases.total), `${n(purchases.bills)} supplier bills`, "orange")}${stat("Receivable now", rupees(receivable.total), `Collected in period: ${rupees(payments.total)}`, "red")}</div>
+    <div class="two-col"><section class="panel"><div class="panel-title"><div><h2>GST summary by HSN</h2><p>Item sales in the selected period</p></div></div>${gstRows.length ? `<div class="table-wrap"><table><thead><tr><th>HSN</th><th class="right">Taxable</th><th class="right">CGST</th><th class="right">SGST</th><th class="right">IGST</th></tr></thead><tbody>${gstRows.map(row => `<tr><td>${escape(row.hsn || "—")}</td><td class="right">${rupees(row.taxable_value)}</td><td class="right">${rupees(row.cgst)}</td><td class="right">${rupees(row.sgst)}</td><td class="right">${rupees(row.igst)}</td></tr>`).join("")}</tbody></table></div>` : empty("No GST sales in this period")}</section>
+    <section class="panel"><div class="panel-title"><div><h2>Sales register</h2><p>${invoiceRows.length} invoice${invoiceRows.length === 1 ? "" : "s"} in the period</p></div></div>${invoiceRows.length ? `<div class="table-wrap short"><table><thead><tr><th>Invoice</th><th>Customer</th><th class="right">Total</th><th></th></tr></thead><tbody>${invoiceRows.map(row => `<tr><td><b>${escape(row.invoice_no)}</b><small>${escape(row.invoice_date)}</small></td><td>${escape(row.customer_name)}</td><td class="right">${rupees(row.grand_total)}</td><td class="right nowrap"><button class="text-button" data-print="a4" data-id="${row.id}">A4</button> · <button class="text-button" data-print="thermal" data-id="${row.id}">3"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No invoices in this period")}</section></div>`;
 }
 
 async function exportSalesCsv(): Promise<void> {
-  try {
-    const report = await api<RecordData>(`/reports?from=${state.reportFrom}&to=${state.reportTo}`);
-    const rows = report.invoices as RecordData[];
-    const headers = ["Invoice No", "Date", "Customer", "GSTIN", "Taxable", "CGST", "SGST", "IGST", "Grand Total"];
-    const csv = [headers, ...rows.map(row => [row.invoice_no, row.invoice_date, row.customer_name, row.customer_gstin, row.subtotal, row.cgst_total, row.sgst_total, row.igst_total, row.grand_total])].map(row => row.map(value => `"${String(value ?? "").replaceAll('"', '""')}"`).join(",")).join("\n");
-    const link = document.createElement("a"); link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); link.download = `rajamani-sales-${state.reportFrom}-to-${state.reportTo}.csv`; link.click(); URL.revokeObjectURL(link.href);
-  } catch (error) { toast(error instanceof Error ? error.message : "Could not export report"); }
+  const rows = (state.report?.invoices || []) as RecordData[];
+  if (!rows.length) return toast("No invoices to export", "info");
+  const headers = ["Invoice No", "Date", "Customer", "GSTIN", "Taxable", "CGST", "SGST", "IGST", "Grand Total"];
+  const csv = [headers, ...rows.map(row => [row.invoice_no, row.invoice_date, row.customer_name, row.customer_gstin, row.subtotal, row.cgst_total, row.sgst_total, row.igst_total, row.grand_total])]
+    .map(row => row.map(value => `"${String(value ?? "").replaceAll('"', '""')}"`).join(",")).join("\r\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8" }));
+  link.download = `sales-${state.reportFrom}-to-${state.reportTo}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  toast(`Exported ${rows.length} invoices`);
 }
+
+// ---------- backup ----------
+function backupPage(): string {
+  const drives = state.drives;
+  return `<div class="backup-layout"><section class="panel backup-hero"><div class="shield">⌁</div><div><h2>Encrypted USB backup</h2><p>Your database is saved as an encrypted <b>.rmbk</b> file on a removable drive. It can be restored only through this POS with the backup password.</p><ul><li>Consistent snapshot taken while the app is running</li><li>Password-protected, authenticated encryption</li><li>Restore keeps a safety copy of the current data</li></ul></div></section>
+  <div class="two-col"><section class="panel"><div class="panel-title"><div><h2>Create USB backup</h2><p>Plug in a pen drive, then refresh.</p></div><button id="refresh-drives" class="text-button">Refresh drives</button></div>${!drives ? loadingBlock() : `<form id="backup-form"><label>USB drive<select id="backup-drive" required><option value="">Select removable drive</option>${drives.map(drive => `<option value="${escape(drive.path)}">${escape(drive.label)} — ${escape(drive.path)}</option>`).join("")}</select></label><label>Backup password<input id="backup-password" required type="password" minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></label><label>Confirm password<input id="backup-confirm" required type="password" minlength="8" autocomplete="new-password"></label><button class="primary wide" ${drives.length ? "" : "disabled"}>Create encrypted backup</button></form>${drives.length ? "" : `<p class="notice">No removable drive detected. Insert a USB drive and press Refresh drives.</p>`}`}</section>
+  <section class="panel"><div class="panel-title"><div><h2>Restore backup</h2><p>Replaces current data after making a safety copy.</p></div></div><form id="restore-form"><label>Backup file path<input id="restore-file" required placeholder="E:\\RajamaniPOS-YYYYMMDD-HHMMSS.rmbk"></label><label>Backup password<input id="restore-password" required type="password" autocomplete="current-password"></label><button class="danger-button wide">Restore encrypted backup</button></form><p class="notice">Restore only when no billing is in progress.</p></section></div></div>`;
+}
+
+// ---------- license ----------
+// In the Windows app the license is picked by path, so the service can delete
+// the file after installing it (single use). The browser can only upload content.
+const licenseUpload = (className: string, text: string) => isTauri()
+  ? `<button class="${className}" id="license-pick">${text}</button>`
+  : `<label class="${className}">${text}<input id="license-file" type="file" accept=".lic"></label>`;
+
+function licenseGate(): string {
+  return `<div class="panel connection-error"><div class="error-icon">!</div><h2>License required</h2><p>${escape(state.licenseBlocked)}</p><div class="license-actions">${licenseUpload("primary", "Upload license file")}<button class="secondary" id="license-retry">Try again</button></div></div>`;
+}
+
+function licenseCard(): string {
+  const license = state.license;
+  if (!license) return "";
+  const summary = license.valid ? `Licensed to <b>${escape(license.customer)}</b> until <b>${escape(license.expires)}</b> (${n(license.days_left)} days left, GMT).${license.clock_verified ? "" : " Clock not yet checked online — connect to the internet."}` : escape(license.reason);
+  return `<hr><h3>License</h3><p>${summary}</p>${licenseUpload("text-button", "Upload renewed license")}`;
+}
+
+// The POS opens only after the service confirms a valid license.
+async function checkLicense(): Promise<void> {
+  try {
+    const status = await api<RecordData>("/license");
+    state.licenseBlocked = status.valid ? "" : String(status.reason);
+  } catch (error) {
+    state.licenseBlocked = errorText(error, "Cannot check the license");
+  }
+  draw();
+  if (!state.licenseBlocked) void loadPage();
+}
+
+async function uploadLicense(input: HTMLInputElement): Promise<void> {
+  const file = input.files?.[0];
+  input.value = "";
+  if (file) await installLicense({ content: await file.text() });
+}
+
+async function pickLicenseFile(): Promise<void> {
+  const path = await openFileDialog({ multiple: false, directory: false, filters: [{ name: "License file", extensions: ["lic"] }] });
+  if (typeof path === "string") await installLicense({ path });
+}
+
+async function installLicense(body: RecordData): Promise<void> {
+  try {
+    state.license = await post<RecordData>("/license", body);
+    if (state.license.file_removed === false) toast(`License active until ${state.license.expires}. Delete the .lic file yourself — it could not be removed.`, "info");
+    else toast(`License active until ${state.license.expires}${state.license.file_removed ? ". The license file was used up and removed." : ""}`);
+    state.licenseBlocked = "";
+    void loadPage();
+  } catch (error) {
+    toast(errorText(error, "Could not install the license"), "error");
+  }
+}
+
+// ---------- settings ----------
+function settingsPage(): string {
+  const settings = state.settings;
+  if (!settings) return loadingBlock();
+  const s = (key: string) => escape(settings[key]);
+  return `<div class="settings-wrap"><section class="panel settings-form"><div class="panel-title"><div><h2>Business profile</h2><p>Printed on GST invoices and bills</p></div></div><form id="settings-form"><div class="form-grid two"><label>Business name<input name="business_name" required value="${s("business_name")}"></label><label>Tagline <small>(under the logo)</small><input name="tagline" placeholder="QUALITY RICE & AGRO PRODUCTS" value="${s("tagline")}"></label></div><div class="form-grid three"><label>Phone<input name="phone" value="${s("phone")}"></label><label>Email<input name="email" type="email" placeholder="billing@ricemill.in" value="${s("email")}"></label><label>Website<input name="website" placeholder="ricemill.in" value="${s("website")}"></label></div><label>Address<textarea name="address" rows="2">${s("address")}</textarea></label><div class="form-grid three"><label>GSTIN<input name="gstin" maxlength="15" class="upper" value="${s("gstin")}"></label><label>State<input name="state" value="${s("state")}"></label><label>State code<input name="state_code" value="${s("state_code")}"></label></div><div class="form-grid two"><label>Financial year<input name="fiscal_year" value="${s("fiscal_year")}"></label><label>Invoice prefix<input name="invoice_prefix" required maxlength="10" pattern="[A-Za-z0-9]+" class="upper" value="${s("invoice_prefix")}"></label></div><label>Default invoice note / terms<textarea name="invoice_terms" rows="2" placeholder="Printed at the bottom of A4 invoices">${s("invoice_terms")}</textarea></label><button class="primary">Save business profile</button></form></section><section class="info-card"><h2>Printers</h2><p>Bills print straight to the printer chosen here. Choose “Show print dialog” to pick a printer each time.</p>${printerForm(settings)}<hr><h3>Data location</h3><p>On Windows, data is stored under <code>%LOCALAPPDATA%\\RajamaniRiceMillPOS</code>. Use Backup &amp; Restore rather than copying the live database files.</p><hr><h3>Shortcuts</h3><p><kbd>F2</kbd> new bill / focus search · <kbd>Enter</kbd> in search adds the item · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves the invoice</p>${licenseCard()}</section></div>`;
+}
+
+function printerForm(settings: RecordData): string {
+  const printers = state.printers;
+  if (!printers) return loadingBlock();
+  const choice = (name: string, label: string) => {
+    const current = String(settings[name] || "");
+    const names = current && !printers.includes(current) ? [current, ...printers] : printers;
+    return `<label>${label}<select name="${name}"><option value="">Show print dialog</option>${names.map(printer => `<option value="${escape(printer)}"${printer === current ? " selected" : ""}>${escape(printer)}</option>`).join("")}</select></label>`;
+  };
+  return `<form id="printer-form" class="form-grid one">${choice("thermal_printer", "3-inch bill printer")}${choice("a4_printer", "A4 invoice printer")}${printers.length ? "" : `<p class="notice">No printers found. Install the printers in Windows Settings, then reopen this page.</p>`}<button class="primary">Save printers</button></form>`;
+}
+
+// ---------- actions ----------
+async function busy(button: HTMLButtonElement | null | undefined, action: () => Promise<void>, failure: string): Promise<void> {
+  if (button?.disabled) return;
+  const label = button?.textContent || "";
+  if (button) { button.disabled = true; button.classList.add("is-busy"); button.textContent = "Please wait…"; }
+  try {
+    await action();
+  } catch (error) {
+    toast(errorText(error, failure), "error");
+  } finally {
+    if (button && button.isConnected) { button.disabled = false; button.classList.remove("is-busy"); button.textContent = label; }
+  }
+}
+
+const formData = (form: HTMLFormElement): RecordData => Object.fromEntries(new FormData(form).entries());
+const submitButton = (form: HTMLFormElement) => form.querySelector<HTMLButtonElement>("button:not([type=button])");
+
+async function handleSubmit(form: HTMLFormElement): Promise<void> {
+  const button = submitButton(form);
+  switch (form.id) {
+    case "product-form": return busy(button, async () => {
+      const id = state.editingProductId;
+      await post<Product>(id ? `/products/${id}` : "/products", formData(form));
+      state.editingProductId = 0;
+      state.dashboard = undefined;
+      await loadLookups();
+      toast(id ? "Product updated" : "Product added");
+      draw();
+    }, "Could not save product");
+    case "customer-form": return busy(button, async () => {
+      const id = state.editingCustomerId;
+      await post<Customer>(id ? `/customers/${id}` : "/customers", formData(form));
+      state.editingCustomerId = 0;
+      await loadLookups();
+      toast(id ? "Customer updated" : "Customer added");
+      draw();
+    }, "Could not save customer");
+    case "purchase-form": return busy(button, async () => {
+      if (!state.purchaseLines.length) throw new Error("Add at least one purchase line");
+      const purchase = state.purchase;
+      await post("/purchases", {
+        vendor_name: purchase.vendorName, vendor_gstin: purchase.vendorGstin, bill_date: purchase.billDate, paid_amount: purchase.paidAmount, notes: purchase.notes,
+        items: state.purchaseLines.map(line => ({ product_id: line.product.id, product_name: line.product.name, quantity: line.quantity, unit_price: line.unit_price, gst_rate: line.gst_rate })),
+      });
+      state.purchaseLines = [];
+      state.purchase = freshPurchase();
+      state.dashboard = undefined;
+      await loadLookups();
+      toast("Purchase saved and stock updated");
+      draw();
+    }, "Could not save purchase");
+    case "payment-form": return busy(button, async () => {
+      await post("/payments", formData(form));
+      toast("Payment recorded");
+      state.dashboard = undefined;
+      await loadPage();
+    }, "Could not record payment");
+    case "report-form": {
+      const from = field<HTMLInputElement>("#report-from")!.value, to = field<HTMLInputElement>("#report-to")!.value;
+      if (from > to) return toast("“From” date must be on or before “To” date", "error");
+      state.reportFrom = from; state.reportTo = to;
+      return loadPage();
+    }
+    case "backup-form": {
+      const password = field<HTMLInputElement>("#backup-password")!.value;
+      if (password !== field<HTMLInputElement>("#backup-confirm")!.value) return toast("Backup passwords do not match", "error");
+      return busy(button, async () => {
+        const result = await post<RecordData>("/backup/create", { drive_path: field<HTMLSelectElement>("#backup-drive")!.value, password });
+        form.reset();
+        toast(`Encrypted backup created: ${result.file}`);
+      }, "Could not create backup");
+    }
+    case "restore-form":
+      if (!window.confirm("Restore will replace all current POS data with the backup. A safety copy is kept. Continue?")) return;
+      return busy(button, async () => {
+        await post("/backup/restore", { backup_file: field<HTMLInputElement>("#restore-file")!.value.trim(), password: field<HTMLInputElement>("#restore-password")!.value });
+        form.reset();
+        state.dashboard = undefined; state.settings = undefined;
+        toast("Backup restored successfully");
+        await loadPage();
+      }, "Could not restore backup");
+    case "printer-form": return busy(button, async () => {
+      state.settings = await post<RecordData>("/settings", formData(form));
+      toast("Printers saved");
+      draw();
+    }, "Could not save printers");
+    case "settings-form": return busy(button, async () => {
+      state.settings = await post<RecordData>("/settings", formData(form));
+      toast("Business profile saved");
+      draw();
+    }, "Could not save settings");
+  }
+}
+
+async function printById(id: number, format: "thermal" | "a4"): Promise<void> {
+  if (id) return printInvoiceById(id, format);
+  if (state.invoice) return printInvoice(state.invoice, format);
+}
+
+// ---------- event delegation: bound once, survives every redraw ----------
+app.addEventListener("click", event => {
+  const clicked = event.target as HTMLElement;
+  if (clicked.classList.contains("modal-backdrop")) return closeModal();
+  if (pos.searchOpen && !clicked.closest(".search-box")) closeSuggest();
+  if (pos.customerResults && !clicked.closest(".cust-search")) { pos.customerResults = false; const results = field<HTMLDivElement>("#cust-results"); if (results) results.hidden = true; }
+  const target = clicked.closest<HTMLElement>("button, [data-page]");
+  if (!target || (target as HTMLButtonElement).disabled) return;
+  const data = target.dataset;
+  if (data.page) return go(data.page as Page);
+  if (data.print) return void printById(n(data.id), data.print as "thermal" | "a4");
+  if (state.page === "billing" && billingClick(target)) return;
+  if (data.removePurchase) { state.purchaseLines.splice(n(data.removePurchase), 1); return draw(); }
+  if (data.editProduct) { state.editingProductId = n(data.editProduct); draw(); return field<HTMLInputElement>("#product-form input[name=name]")?.focus(); }
+  if (data.editCustomer) { state.editingCustomerId = n(data.editCustomer); draw(); return field<HTMLInputElement>("#customer-form input[name=name]")?.focus(); }
+  if (data.range) { state.reportFrom = data.range === "today" ? today() : monthStart(); state.reportTo = today(); return void loadPage(); }
+  switch (target.id) {
+    case "toggle-manage": state.manageOpen = !state.manageOpen; return draw();
+    case "add-purchase-line": return addPurchaseLine();
+    case "cancel-edit-product": state.editingProductId = 0; return draw();
+    case "cancel-edit-customer": state.editingCustomerId = 0; return draw();
+    case "refresh-drives": state.drives = undefined; draw(); return void loadPage();
+    case "export-report": return void exportSalesCsv();
+    case "retry": return void loadPage();
+    case "license-retry": return void checkLicense();
+    case "license-pick": return void pickLicenseFile();
+  }
+});
+
+app.addEventListener("input", event => {
+  const target = event.target as HTMLInputElement;
+  if (state.page === "billing" && billingInput(target)) return;
+  const data = target.dataset;
+  if (data.purchase) { (state.purchase as Record<string, unknown>)[data.purchase] = target.value; return; }
+  switch (target.id) {
+    case "stock-search": state.stockQuery = target.value; return applyTableFilter("stock-table", target.value);
+    case "customer-search": state.customerQuery = target.value; return applyTableFilter("customer-table", target.value);
+  }
+});
+
+app.addEventListener("change", event => {
+  const target = event.target as HTMLInputElement;
+  if (target.id === "license-file") return void uploadLicense(target);
+  if (state.page === "billing" && billingChange(target)) return;
+  if (target.id === "payment-customer") {
+    const customer = state.customers.find(item => String(item.id) === target.value);
+    const amount = field<HTMLInputElement>("#payment-amount");
+    if (amount && customer) { amount.max = String(customer.outstanding); if (!amount.value) amount.value = String(customer.outstanding); }
+  }
+});
+
+app.addEventListener("submit", event => {
+  event.preventDefault();
+  void handleSubmit(event.target as HTMLFormElement);
+});
+
+// Keep the search box focused while picking from the list, and follow the mouse.
+app.addEventListener("mousedown", event => { if ((event.target as HTMLElement).closest(".suggest-option, .search-results")) event.preventDefault(); });
+app.addEventListener("mousemove", event => {
+  const option = (event.target as HTMLElement).closest<HTMLElement>(".suggest-option");
+  if (!option || n(option.dataset.index) === pos.pick) return;
+  pos.pick = n(option.dataset.index);
+  refreshSuggest();
+});
+
+app.addEventListener("keydown", event => {
+  if (state.page === "billing") billingKeydown(event);
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "F2") {
+    event.preventDefault();
+    if (pos.modal) closeModal();
+    if (state.page !== "billing") go("billing");
+    window.setTimeout(() => field<HTMLInputElement>("#bill-search")?.focus(), 0);
+    return;
+  }
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && state.page === "billing" && !pos.modal) {
+    event.preventDefault();
+    const button = field<HTMLButtonElement>("#complete-bill");
+    if (button && !button.disabled) void saveInvoice(button);
+    return;
+  }
+  billingShortcut(event);
+});
 
 function formatLongDate(iso: unknown): string {
   const raw = String(iso || "").trim();
@@ -532,9 +1572,9 @@ async function printInvoiceById(id: number, format: "thermal" | "a4"): Promise<v
   if (!id) return;
   try {
     const invoice = await api<Invoice>(`/invoices/detail?id=${id}`);
-    printInvoice(invoice, format);
+    await printInvoice(invoice, format);
   } catch (error) {
-    toast(error instanceof Error ? error.message : "Could not load invoice");
+    toast(errorText(error, "Could not load invoice"), "error");
   }
 }
 
@@ -809,7 +1849,6 @@ function buildA4InvoiceHtml(invoice: Invoice): string {
 
       ${noteText ? `<div class="note-box"><div class="note-title">NOTE:</div><div>${escape(noteText).replaceAll("\n", "<br>")}</div></div>` : ""}
     </div>
-    <script>window.onload=()=>window.print()<\/script>
   </body></html>`;
 }
 
@@ -822,14 +1861,50 @@ function buildThermalInvoiceHtml(invoice: Invoice): string {
     <div class="meta"><div class="box"><b>Invoice</b><p>${escape(invoice.invoice_no)}<br>${escape(invoice.invoice_date)}</p></div><div class="box"><b>Bill to</b><p>${escape(invoice.customer_name)}${invoice.customer_phone ? `<br>${escape(invoice.customer_phone)}` : ""}${invoice.customer_gstin ? `<br>GSTIN: ${escape(invoice.customer_gstin)}` : ""}${invoice.customer_address ? `<br>${escape(invoice.customer_address)}` : ""}</p></div></div>
     <table><thead><tr><th>Item</th><th class="right">Amount</th></tr></thead><tbody>${thermalRows}</tbody></table>
     <div class="total"><div><span>Taxable value</span><span>${rupees(invoice.subtotal)}</span></div>${n(invoice.cgst_total) ? `<div><span>CGST</span><span>${rupees(invoice.cgst_total)}</span></div>` : ""}${n(invoice.sgst_total) ? `<div><span>SGST</span><span>${rupees(invoice.sgst_total)}</span></div>` : ""}${n(invoice.igst_total) ? `<div><span>IGST</span><span>${rupees(invoice.igst_total)}</span></div>` : ""}${n(invoice.discount_total) ? `<div><span>Discount</span><span>-${rupees(invoice.discount_total)}</span></div>` : ""}<div><span>Round off</span><span>${rupees(invoice.round_off)}</span></div><div class="grand"><span>Grand total</span><span>${rupees(invoice.grand_total)}</span></div>${n(invoice.paid_amount) ? `<div><span>Paid (${escape(invoice.payment_mode)})</span><span>${rupees(invoice.paid_amount)}</span></div>` : ""}${n(invoice.balance_amount) ? `<div><span>Balance due</span><span>${rupees(invoice.balance_amount)}</span></div>` : ""}</div>
-    <p class="foot">Thank you for your business · Computer generated invoice</p><script>window.onload=()=>window.print()<\/script></body></html>`;
+    <p class="foot">Thank you for your business · Computer generated invoice</p></body></html>`;
 }
 
-function printInvoice(invoice: Invoice, format: "thermal" | "a4"): void {
-  const windowRef = window.open("", "_blank", "width=960,height=780");
-  if (!windowRef) return toast("Allow pop-ups to print the invoice");
-  windowRef.document.write(format === "a4" ? buildA4InvoiceHtml(invoice) : buildThermalInvoiceHtml(invoice));
-  windowRef.document.close();
+// Prints inside the app — never a new tab or window. In the Windows app, a
+// printer chosen in Settings is used directly; otherwise the print dialog opens.
+async function printInvoice(invoice: Invoice, format: "thermal" | "a4"): Promise<void> {
+  const html = format === "a4" ? buildA4InvoiceHtml(invoice) : buildThermalInvoiceHtml(invoice);
+  const printer = String(state.settings?.[format === "a4" ? "a4_printer" : "thermal_printer"] || "");
+  if (!isTauri() || !printer) return printInFrame(html);
+  try {
+    await invoke("print_html", { html, printer });
+    toast(`${invoice.invoice_no} sent to ${printer}`);
+  } catch (error) {
+    toast(typeof error === "string" ? error : errorText(error, "Printing failed"), "error");
+  }
 }
 
-void render();
+function printInFrame(html: string): void {
+  document.querySelector("#print-frame")?.remove();
+  const frame = document.createElement("iframe");
+  frame.id = "print-frame";
+  frame.setAttribute("aria-hidden", "true");
+  frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0";
+  frame.onload = () => frame.contentWindow?.print();
+  frame.srcdoc = html;
+  document.body.appendChild(frame);
+}
+
+window.setInterval(() => { const clock = document.querySelector("#pos-clock"); if (clock) clock.textContent = clockFormat.format(new Date()); }, 15000);
+
+// ---------- start ----------
+const initialPage = location.hash.slice(1) as Page;
+if (initialPage in PAGES) state.page = initialPage;
+else history.replaceState(null, "", `#${state.page}`);
+
+// Follow the address bar: typed #page links, Back/Forward and in-app <a href="#…"> all route here.
+function followHash(): void {
+  const page = location.hash.slice(1) as Page;
+  if (!(page in PAGES)) { history.replaceState(null, "", `#${state.page}`); return; }
+  if (page === state.page) return;
+  if (state.licenseBlocked) { state.page = page; return; }
+  go(page);
+}
+window.addEventListener("hashchange", followHash);
+window.addEventListener("popstate", followHash);
+draw();
+void checkLicense();

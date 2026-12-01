@@ -1,11 +1,16 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 // Starts the two local processes required when the UI is opened in a browser.
 // Tauri development starts its own Python process, so it uses `dev:web` instead.
 const isWindows = process.platform === "win32";
-const python = isWindows ? "py" : "python3";
-const pythonArgs = isWindows ? ["-3", "backend/app.py"] : ["backend/app.py"];
+// Prefer the project's .venv, which has backend/requirements.txt installed
+// (USB backup needs the cryptography package).
+const venvPython = isWindows ? join(".venv", "Scripts", "python.exe") : join(".venv", "bin", "python");
+const useVenv = existsSync(venvPython);
+const python = useVenv ? venvPython : isWindows ? "py" : "python3";
+const pythonArgs = useVenv || !isWindows ? ["backend/app.py"] : ["-3", "backend/app.py"];
 const vite = join("node_modules", ".bin", isWindows ? "vite.cmd" : "vite");
 
 const api = spawn(python, pythonArgs, { stdio: "inherit" });

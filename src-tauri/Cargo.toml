@@ -14,4 +14,10 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
+
+[target.'cfg(windows)'.dependencies]
+# Must match the versions Tauri uses (see `cargo tree -i webview2-com`).
+webview2-com = "0.39"
+windows = "0.62"

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Capabilities for the Rajamani POS desktop window",
   "windows": ["main"],
-  "permissions": ["core:default", "shell:allow-spawn"]
+  "permissions": ["core:default", "shell:allow-spawn", "dialog:allow-open"]
 }

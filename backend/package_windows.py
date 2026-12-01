@@ -13,7 +13,7 @@ root = Path(__file__).resolve().parents[1]
 backend = root / "backend"
 target = root / "src-tauri" / "binaries"
 
-subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--name", "rajamani-api", str(backend / "app.py")], cwd=backend, check=True)
+subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--collect-all", "tzdata", "--name", "rajamani-api", str(backend / "app.py")], cwd=backend, check=True)
 target.mkdir(exist_ok=True)
 source = backend / "dist" / "rajamani-api.exe"
 destination = target / "rajamani-api-x86_64-pc-windows-msvc.exe"
