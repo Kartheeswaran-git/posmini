@@ -873,8 +873,8 @@ def restore_backup(data: dict[str, Any]) -> dict[str, Any]:
 # the public key, so it can verify a license file but never create one.
 LICENSE_PRODUCT = "rajamani-pos"
 LICENSE_PUBLIC_KEY = b"""-----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnMYzmTJBlUQMiXkBtybOqfZ3PS52
-yhm8nh2K7G+Sr0R/pFuK40zW/N+3i+SuMlp2kxJa6INfBune1mH6pfGHDQ==
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVor/Uq2lhfw9f3zpt+2f40nacyn2
+WZ0TcwizXCFZJZBKECokFuIgs7UJ4JMF3/0vjHqJExz6ZMuObsVm5R2lKw==
 -----END PUBLIC KEY-----
 """
 LICENSE_PATH = DATA_DIR / "license.lic"
