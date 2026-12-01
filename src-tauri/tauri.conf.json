@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Rajamani Rice Mill POS",
+  "version": "0.1.0",
+  "identifier": "com.rajamani.ricemillpos",
+  "build": {
+    "beforeDevCommand": "npm run dev:web",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "title": "Rajamani Rice Mill POS",
+      "width": 1440,
+      "height": 900,
+      "minWidth": 1080,
+      "minHeight": 700,
+      "resizable": true
+    }],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "externalBin": ["binaries/rajamani-api"]
+  }
+}
