@@ -5,7 +5,7 @@ An offline-first Windows POS for rice-mill billing. The Tauri desktop shell host
 ## Included workflows
 
 - GST tax invoices with CGST/SGST or interstate IGST, HSN, GSTIN, invoice numbering, and sales register
-- 3-inch (80 mm) thermal bill and A4 GST invoice print layouts using the installed Windows print dialog
+- 4-inch thermal bill and A4 GST invoice print layouts using the installed Windows print dialog
 - Keyboard-wedge barcode scanner support: focus the bill search box and scan
 - Purchase entry which updates stock, product catalogue with reorder levels, and low-stock dashboard alerts
 - Customer directory, receivables, credit limits, cash/UPI/card/bank payment tracking
@@ -47,4 +47,4 @@ The last command creates the NSIS installer under `src-tauri\target\release\bund
 
 Windows data is stored locally at `%LOCALAPPDATA%\RajamaniRiceMillPOS\rajamani_pos.db`. Do not copy the live SQLite/WAL files while the app is open—use **USB Backup**. Backup files contain an encrypted, authenticated database and use the `.rmbk` extension. Keep the chosen backup password safely: without it, the backup cannot be restored.
 
-Printing is routed through Windows, so install/set up the 3-inch thermal printer and A4 printer in Windows first. At print time choose **3-inch thermal bill** or **A4 GST invoice**, then select the matching installed printer.
+Printing is routed through Windows, so install/set up the 4-inch thermal printer and A4 printer in Windows first. At print time choose **4-inch thermal bill** or **A4 GST invoice**, then select the matching installed printer.

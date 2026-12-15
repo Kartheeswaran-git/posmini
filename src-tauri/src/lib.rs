@@ -1,11 +1,12 @@
 mod printing;
+mod usb_printer;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![printing::print_html])
+        .invoke_handler(tauri::generate_handler![printing::print_html, usb_printer::list_usb_printers, usb_printer::usb_print])
         .setup(|app| {
             #[cfg(debug_assertions)]
             {

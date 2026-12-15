@@ -211,6 +211,9 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "invoice_terms": "TEXT NOT NULL DEFAULT ''",
         "thermal_printer": "TEXT NOT NULL DEFAULT ''",
         "a4_printer": "TEXT NOT NULL DEFAULT ''",
+        "usb_columns": "TEXT NOT NULL DEFAULT '64'",
+        "logo": "TEXT NOT NULL DEFAULT ''",
+        "usb_cut": "TEXT NOT NULL DEFAULT '1'",
     },
     "invoices": {
         "due_date": "TEXT NOT NULL DEFAULT ''",
@@ -228,9 +231,17 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "shipping_charge": "REAL NOT NULL DEFAULT 0",
         "shipping_gst_rate": "REAL NOT NULL DEFAULT 0",
         "shipping_tax": "REAL NOT NULL DEFAULT 0",
+        "bill_type": "TEXT NOT NULL DEFAULT 'gst'",
     },
     "products": {
         "bag_size": "REAL NOT NULL DEFAULT 0",
+        "stock_quick": "REAL NOT NULL DEFAULT 0",
+    },
+    "purchases": {
+        "bill_type": "TEXT NOT NULL DEFAULT 'gst'",
+    },
+    "payments": {
+        "bill_type": "TEXT NOT NULL DEFAULT 'gst'",
     },
     "invoice_items": {
         "description": "TEXT NOT NULL DEFAULT ''",
@@ -306,7 +317,7 @@ def get_settings() -> dict[str, Any]:
 
 
 def save_settings(data: dict[str, Any]) -> dict[str, Any]:
-    allowed = ["business_name", "tagline", "address", "phone", "email", "website", "gstin", "state", "state_code", "fiscal_year", "invoice_prefix", "invoice_terms", "thermal_printer", "a4_printer"]
+    allowed = ["business_name", "tagline", "address", "phone", "email", "website", "gstin", "state", "state_code", "fiscal_year", "invoice_prefix", "invoice_terms", "thermal_printer", "a4_printer", "usb_columns", "usb_cut", "logo"]
     fields = {key: str(data[key]).strip() for key in allowed if key in data}
     if "business_name" in fields:
         require(fields["business_name"], "Business name")
@@ -317,6 +328,14 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
         fields["invoice_prefix"] = prefix
     if "gstin" in fields:
         fields["gstin"] = gstin(fields["gstin"])
+    if "logo" in fields and fields["logo"]:
+        if not fields["logo"].startswith("data:image/") or len(fields["logo"]) > 400_000:
+            raise ValueError("The logo must be a small image")
+    if "usb_columns" in fields:
+        if not fields["usb_columns"].isdigit() or not 32 <= int(fields["usb_columns"]) <= 100:
+            raise ValueError("Characters per line must be a number from 32 to 100")
+    if "usb_cut" in fields:
+        fields["usb_cut"] = "1" if fields["usb_cut"] in ("1", "on", "true") else "0"
     if not fields:
         return get_settings()
     with db(write=True) as con:
@@ -324,72 +343,92 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
     return get_settings()
 
 
-def dashboard() -> dict[str, Any]:
+MODES = ("gst", "quick", "all")
+
+
+def mode_of(value: Any, default: str = "all") -> str:
+    text = str(value or "").strip().lower()
+    return text if text in MODES else default
+
+
+def bill_filter(mode: str, column: str = "bill_type") -> tuple[str, tuple]:
+    """SQL fragment (starting with AND) and parameters limiting rows to one bill type."""
+    return ("", ()) if mode == "all" else (f" AND {column} = ?", (mode,))
+
+
+STOCK_EXPR = {"gst": "stock_qty", "quick": "stock_quick", "all": "(stock_qty + stock_quick)"}
+
+
+def dashboard(mode: str = "all") -> dict[str, Any]:
     """Everything the overview screen shows, in one read-only snapshot."""
+    mode = mode_of(mode)
     current = india_now().date()
     today = current.isoformat()
     yesterday = (current - timedelta(days=1)).isoformat()
     month_start = current.replace(day=1).isoformat()
     trend_start = (current - timedelta(days=13)).isoformat()
+    f, fp = bill_filter(mode)
+    fi, _ = bill_filter(mode, "i.bill_type")
+    stock_expr = STOCK_EXPR[mode]
     with db() as con:
         def total(sql: str, params: tuple = ()) -> dict[str, Any]:
             return one(con.execute(sql, params)) or {}
 
-        sale_sql = """SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount, COALESCE(SUM(paid_amount), 0) paid,
+        sale_sql = f"""SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount, COALESCE(SUM(paid_amount), 0) paid,
           COALESCE(SUM(balance_amount), 0) credit, COALESCE(SUM(cgst_total + sgst_total + igst_total), 0) tax
-          FROM invoices WHERE invoice_date BETWEEN ? AND ?"""
-        sales = total(sale_sql, (today, today))
-        sales_yesterday = total(sale_sql, (yesterday, yesterday))
-        month = total(sale_sql, (month_start, today))
-        all_sales = total(sale_sql, ("0000-01-01", "9999-12-31"))
-        today_qty = total("""SELECT COALESCE(SUM(ii.quantity), 0) qty FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id
-          WHERE i.invoice_date = ?""", (today,))
-        collected_today = total("SELECT COALESCE(SUM(amount), 0) amount, COUNT(*) count FROM payments WHERE payment_date = ?", (today,))
-        month_tax = total("""SELECT COALESCE(SUM(subtotal), 0) taxable, COALESCE(SUM(cgst_total), 0) cgst, COALESCE(SUM(sgst_total), 0) sgst,
-          COALESCE(SUM(igst_total), 0) igst FROM invoices WHERE invoice_date BETWEEN ? AND ?""", (month_start, today))
-        month_cost = total("""SELECT COALESCE(SUM(ii.taxable_value - ii.quantity * COALESCE(p.purchase_price, 0)), 0) profit,
+          FROM invoices WHERE invoice_date BETWEEN ? AND ?{f}"""
+        sales = total(sale_sql, (today, today, *fp))
+        sales_yesterday = total(sale_sql, (yesterday, yesterday, *fp))
+        month = total(sale_sql, (month_start, today, *fp))
+        all_sales = total(sale_sql, ("0000-01-01", "9999-12-31", *fp))
+        today_qty = total(f"""SELECT COALESCE(SUM(ii.quantity), 0) qty FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id
+          WHERE i.invoice_date = ?{fi}""", (today, *fp))
+        collected_today = total(f"SELECT COALESCE(SUM(amount), 0) amount, COUNT(*) count FROM payments WHERE payment_date = ?{f}", (today, *fp))
+        month_tax = total(f"""SELECT COALESCE(SUM(subtotal), 0) taxable, COALESCE(SUM(cgst_total), 0) cgst, COALESCE(SUM(sgst_total), 0) sgst,
+          COALESCE(SUM(igst_total), 0) igst FROM invoices WHERE invoice_date BETWEEN ? AND ?{f}""", (month_start, today, *fp))
+        month_cost = total(f"""SELECT COALESCE(SUM(ii.taxable_value - ii.quantity * COALESCE(p.purchase_price, 0)), 0) profit,
           COALESCE(SUM(ii.taxable_value), 0) taxable
           FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id LEFT JOIN products p ON p.id = ii.product_id
-          WHERE i.invoice_date BETWEEN ? AND ?""", (month_start, today))
-        purchases_month = total("""SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount, COALESCE(SUM(grand_total - paid_amount), 0) unpaid
-          FROM purchases WHERE bill_date BETWEEN ? AND ?""", (month_start, today))
-        purchases_all = total("SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount FROM purchases")
-        payments_month = total("SELECT COUNT(*) count, COALESCE(SUM(amount), 0) amount FROM payments WHERE payment_date BETWEEN ? AND ?", (month_start, today))
-        stock = total("""SELECT COUNT(*) count, COALESCE(SUM(stock_qty * purchase_price), 0) amount, COALESCE(SUM(stock_qty * sale_price), 0) sale_value,
-          COALESCE(SUM(stock_qty > 0), 0) in_stock, COALESCE(SUM(stock_qty <= 0), 0) out_of_stock,
-          COALESCE(SUM(stock_qty > 0 AND stock_qty <= reorder_level), 0) low
+          WHERE i.invoice_date BETWEEN ? AND ?{fi}""", (month_start, today, *fp))
+        purchases_month = total(f"""SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount, COALESCE(SUM(grand_total - paid_amount), 0) unpaid
+          FROM purchases WHERE bill_date BETWEEN ? AND ?{f}""", (month_start, today, *fp))
+        purchases_all = total(f"SELECT COUNT(*) count, COALESCE(SUM(grand_total), 0) amount FROM purchases WHERE 1 = 1{f}", fp)
+        payments_month = total(f"SELECT COUNT(*) count, COALESCE(SUM(amount), 0) amount FROM payments WHERE payment_date BETWEEN ? AND ?{f}", (month_start, today, *fp))
+        stock = total(f"""SELECT COUNT(*) count, COALESCE(SUM({stock_expr} * purchase_price), 0) amount, COALESCE(SUM({stock_expr} * sale_price), 0) sale_value,
+          COALESCE(SUM({stock_expr} > 0), 0) in_stock, COALESCE(SUM({stock_expr} <= 0), 0) out_of_stock,
+          COALESCE(SUM({stock_expr} > 0 AND {stock_expr} <= reorder_level), 0) low
           FROM products WHERE active = 1""")
         customers = total("""SELECT COUNT(*) count, COALESCE(SUM(outstanding > 0), 0) with_due, COALESCE(SUM(outstanding), 0) due,
           COALESCE(SUM(credit_limit > 0 AND outstanding > credit_limit), 0) over_limit FROM customers""")
         due = {"count": customers.get("with_due", 0), "amount": customers.get("due", 0)}
-        low = rows(con.execute("""SELECT id, name, stock_qty, reorder_level, unit FROM products
-          WHERE active = 1 AND stock_qty <= reorder_level ORDER BY stock_qty <= 0 DESC, stock_qty * 1.0 / MAX(reorder_level, 1) ASC LIMIT 8"""))
-        recent = rows(con.execute("""SELECT i.id, i.invoice_no, i.invoice_date, i.customer_name, i.grand_total, i.paid_amount,
-          i.balance_amount, i.payment_mode, i.created_at,
+        low = rows(con.execute(f"""SELECT id, name, {stock_expr} AS stock_qty, reorder_level, unit FROM products
+          WHERE active = 1 AND {stock_expr} <= reorder_level ORDER BY {stock_expr} <= 0 DESC, {stock_expr} * 1.0 / MAX(reorder_level, 1) ASC LIMIT 8"""))
+        recent = rows(con.execute(f"""SELECT i.id, i.invoice_no, i.invoice_date, i.customer_name, i.grand_total, i.paid_amount,
+          i.balance_amount, i.payment_mode, i.created_at, i.bill_type,
           (SELECT COUNT(*) FROM invoice_items ii WHERE ii.invoice_id = i.id) AS item_count
-          FROM invoices i ORDER BY i.id DESC LIMIT 12"""))
-        daily = {row["day"]: row for row in rows(con.execute("""SELECT invoice_date day, COUNT(*) count, COALESCE(SUM(grand_total), 0) amount
-          FROM invoices WHERE invoice_date BETWEEN ? AND ? GROUP BY invoice_date""", (trend_start, today)))}
+          FROM invoices i WHERE 1 = 1{fi} ORDER BY i.id DESC LIMIT 12""", fp))
+        daily = {row["day"]: row for row in rows(con.execute(f"""SELECT invoice_date day, COUNT(*) count, COALESCE(SUM(grand_total), 0) amount
+          FROM invoices WHERE invoice_date BETWEEN ? AND ?{f} GROUP BY invoice_date""", (trend_start, today, *fp)))}
         trend = []
         for offset in range(13, -1, -1):
             day = (current - timedelta(days=offset)).isoformat()
             trend.append({"day": day, "count": daily.get(day, {}).get("count", 0), "amount": daily.get(day, {}).get("amount", 0)})
-        pay_modes = rows(con.execute("""SELECT payment_mode mode, COUNT(*) count, COALESCE(SUM(grand_total), 0) amount
-          FROM invoices WHERE invoice_date BETWEEN ? AND ? GROUP BY payment_mode ORDER BY amount DESC""", (month_start, today)))
-        top_products = rows(con.execute("""SELECT ii.product_name name, ii.unit unit, SUM(ii.quantity) qty, SUM(ii.line_total) amount
-          FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.invoice_date BETWEEN ? AND ?
-          GROUP BY ii.product_name, ii.unit ORDER BY amount DESC LIMIT 6""", (month_start, today)))
-        top_customers = rows(con.execute("""SELECT customer_name name, COUNT(*) count, SUM(grand_total) amount FROM invoices
-          WHERE invoice_date BETWEEN ? AND ? GROUP BY COALESCE(customer_id, customer_name) ORDER BY amount DESC LIMIT 6""", (month_start, today)))
+        pay_modes = rows(con.execute(f"""SELECT payment_mode mode, COUNT(*) count, COALESCE(SUM(grand_total), 0) amount
+          FROM invoices WHERE invoice_date BETWEEN ? AND ?{f} GROUP BY payment_mode ORDER BY amount DESC""", (month_start, today, *fp)))
+        top_products = rows(con.execute(f"""SELECT ii.product_name name, ii.unit unit, SUM(ii.quantity) qty, SUM(ii.line_total) amount
+          FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.invoice_date BETWEEN ? AND ?{fi}
+          GROUP BY ii.product_name, ii.unit ORDER BY amount DESC LIMIT 6""", (month_start, today, *fp)))
+        top_customers = rows(con.execute(f"""SELECT customer_name name, COUNT(*) count, SUM(grand_total) amount FROM invoices
+          WHERE invoice_date BETWEEN ? AND ?{f} GROUP BY COALESCE(customer_id, customer_name) ORDER BY amount DESC LIMIT 6""", (month_start, today, *fp)))
         dues = rows(con.execute("""SELECT id, code, name, phone, outstanding, credit_limit FROM customers
           WHERE outstanding > 0 ORDER BY outstanding DESC LIMIT 6"""))
-        recent_purchases = rows(con.execute("""SELECT id, purchase_no, vendor_name, bill_date, grand_total, paid_amount FROM purchases
-          ORDER BY id DESC LIMIT 5"""))
-        recent_payments = rows(con.execute("""SELECT id, payment_date, customer_name, amount, payment_mode, reference_no FROM payments
-          ORDER BY id DESC LIMIT 5"""))
+        recent_purchases = rows(con.execute(f"""SELECT id, purchase_no, vendor_name, bill_date, grand_total, paid_amount, bill_type FROM purchases
+          WHERE 1 = 1{f} ORDER BY id DESC LIMIT 5""", fp))
+        recent_payments = rows(con.execute(f"""SELECT id, payment_date, customer_name, amount, payment_mode, reference_no FROM payments
+          WHERE 1 = 1{f} ORDER BY id DESC LIMIT 5""", fp))
         business = total("SELECT business_name, gstin, state, fiscal_year FROM settings WHERE id = 1")
     return {
-        "today": today, "month_start": month_start, "business": business,
+        "mode": mode, "today": today, "month_start": month_start, "business": business,
         "sales": {**sales, "qty": today_qty.get("qty", 0)}, "sales_yesterday": sales_yesterday,
         "collected_today": collected_today, "month": month, "all_sales": all_sales,
         "month_tax": month_tax, "month_profit": month_cost,
@@ -400,11 +439,21 @@ def dashboard() -> dict[str, Any]:
     }
 
 
-def list_products(query: str = "") -> list[dict[str, Any]]:
+def list_products(query: str = "", mode: str = "gst") -> list[dict[str, Any]]:
+    """Products with the stock figure of the chosen view in stock_qty (gst / quick / all)."""
+    mode = mode_of(mode, "gst")
     term = f"%{query.strip()}%"
     with db() as con:
-        return rows(con.execute("""SELECT * FROM products WHERE active = 1 AND
+        products = rows(con.execute("""SELECT * FROM products WHERE active = 1 AND
           (name LIKE ? OR barcode LIKE ? OR hsn LIKE ?) ORDER BY name""", (term, term, term)))
+    for product in products:
+        product["stock_gst"] = product["stock_qty"]
+        product["stock_all"] = money(product["stock_qty"] + product["stock_quick"])
+        if mode == "quick":
+            product["stock_qty"] = product["stock_quick"]
+        elif mode == "all":
+            product["stock_qty"] = product["stock_all"]
+    return products
 
 
 def product_fields(data: dict[str, Any]) -> dict[str, Any]:
@@ -435,6 +484,12 @@ def insert_product(con: sqlite3.Connection, fields: dict[str, Any]) -> int:
 
 def save_product(data: dict[str, Any], product_id: int | None = None) -> dict[str, Any]:
     fields = product_fields(data)
+    mode = mode_of(data.get("mode"), "gst")
+    # The stock typed on the form belongs to the view being edited; "All" is read-only for stock.
+    if mode == "quick":
+        fields["stock_quick"] = fields.pop("stock_qty")
+    elif mode == "all":
+        fields.pop("stock_qty")
     with db(write=True) as con:
         if product_id:
             if not con.execute("SELECT 1 FROM products WHERE id = ?", (product_id,)).fetchone():
@@ -473,7 +528,7 @@ def save_customer(data: dict[str, Any], customer_id: int | None = None) -> dict[
     return result or {}
 
 
-def quote_line(product: dict[str, Any], quantity: Any, inter_state: bool, discount_percent: Any = 0, description: str = "", rate: Any = None) -> dict[str, Any]:
+def quote_line(product: dict[str, Any], quantity: Any, inter_state: bool, discount_percent: Any = 0, description: str = "", rate: Any = None, taxed: bool = True) -> dict[str, Any]:
     qty = money(quantity, "Quantity")
     if qty <= 0:
         raise ValueError(f"Quantity for {product['name']} must be greater than zero")
@@ -483,9 +538,9 @@ def quote_line(product: dict[str, Any], quantity: Any, inter_state: bool, discou
     gross = money(qty * unit_price)
     disc_amount = money(gross * disc_pct / 100)
     taxable = money(gross - disc_amount)
-    cgst_rate = 0 if inter_state else money(product["cgst_rate"])
-    sgst_rate = 0 if inter_state else money(product["sgst_rate"])
-    igst_rate = money(product["igst_rate"]) if inter_state else 0
+    cgst_rate = 0 if inter_state or not taxed else money(product["cgst_rate"])
+    sgst_rate = 0 if inter_state or not taxed else money(product["sgst_rate"])
+    igst_rate = money(product["igst_rate"]) if inter_state and taxed else 0
     cgst_amount = money(taxable * cgst_rate / 100)
     sgst_amount = money(taxable * sgst_rate / 100)
     igst_amount = money(taxable * igst_rate / 100)
@@ -503,8 +558,11 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
     sale_lines = data.get("items") or []
     if not sale_lines:
         raise ValueError("Add at least one item to the bill")
+    quick = str(data.get("bill_type") or "").lower() == "quick"  # non-GST bill: no tax, own number series and stock
+    bill_type = "quick" if quick else "gst"
+    stock_col = "stock_quick" if quick else "stock_qty"
     customer_id = int(data.get("customer_id") or 0) or None
-    inter_state = bool(data.get("is_interstate"))
+    inter_state = bool(data.get("is_interstate")) and not quick
     payment_mode = str(data.get("payment_mode") or "Cash").strip() or "Cash"
     raw_paid = data.get("paid_amount")
     # A blank "paid" field means the bill is settled in full, except on credit.
@@ -512,7 +570,7 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
     paid = 0.0 if paid_in_full else non_negative(raw_paid, "Paid amount")
     invoice_date = str(data.get("invoice_date") or india_now().date().isoformat())
     shipping_charge = non_negative(data.get("shipping_charge"), "Shipping charge")
-    shipping_gst_rate = min(non_negative(data.get("shipping_gst_rate"), "Shipping GST rate"), 100.0)
+    shipping_gst_rate = 0.0 if quick else min(non_negative(data.get("shipping_gst_rate"), "Shipping GST rate"), 100.0)
     with db(write=True) as con:
         customer: dict[str, Any] | None = None
         if customer_id:
@@ -521,7 +579,7 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("Customer not found")
         customer_name = str(data.get("customer_name") or (customer or {}).get("name") or "Cash Customer").strip()
         customer_phone = str(data.get("customer_phone") or (customer or {}).get("phone") or "").strip()
-        customer_gstin = gstin(data.get("customer_gstin") or (customer or {}).get("gstin") or "")
+        customer_gstin = "" if quick else gstin(data.get("customer_gstin") or (customer or {}).get("gstin") or "")
         customer_address = str(data.get("customer_address") or (customer or {}).get("address") or "").strip()
         customer_state = str(data.get("customer_state") or (customer or {}).get("state") or "").strip()
 
@@ -560,8 +618,8 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
                 ))
                 customer_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         settings = one(con.execute("SELECT * FROM settings WHERE id = 1")) or {"invoice_prefix": "RRM", "state": "Tamil Nadu", "state_code": "33"}
-        place_of_supply = str(data.get("place_of_supply") or "").strip()
-        if not place_of_supply:
+        place_of_supply = "" if quick else str(data.get("place_of_supply") or "").strip()
+        if not place_of_supply and not quick:
             if customer_state:
                 place_of_supply = customer_state
             elif settings.get("state"):
@@ -573,9 +631,9 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
             if not product:
                 raise ValueError("A product in this bill no longer exists")
             requested[product["id"]] = money(requested.get(product["id"], 0) + money(incoming.get("quantity"), "Quantity"))
-            if money(product["stock_qty"]) < requested[product["id"]]:
-                raise ValueError(f"Insufficient stock for {product['name']} (available {product['stock_qty']:g} {product['unit']})")
-            lines.append(quote_line(product, incoming.get("quantity"), inter_state, incoming.get("discount_percent", 0), str(incoming.get("description") or ""), incoming.get("unit_price")))
+            if money(product[stock_col]) < requested[product["id"]]:
+                raise ValueError(f"Insufficient {'Non-GST' if quick else 'GST'} stock for {product['name']} (available {product[stock_col]:g} {product['unit']})")
+            lines.append(quote_line(product, incoming.get("quantity"), inter_state, incoming.get("discount_percent", 0), str(incoming.get("description") or ""), incoming.get("unit_price"), taxed=not quick))
         items_gross = money(sum(line["quantity"] * line["unit_price"] for line in lines))
         gross_total = money(items_gross + shipping_charge)
         discount_total = money(sum(line["discount_amount"] for line in lines))
@@ -602,15 +660,15 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
             limit = money(account.get("credit_limit"))
             if limit > 0 and money(account.get("outstanding")) + balance > limit:
                 raise ValueError(f"Credit limit exceeded for {account.get('name')}: limit {limit:,.2f}, outstanding {money(account.get('outstanding')):,.2f}")
-        invoice_no = next_number(con, "invoices", "invoice_no", settings["invoice_prefix"])
+        invoice_no = next_number(con, "invoices", "invoice_no", "Q" if quick else settings["invoice_prefix"])
         con.execute("""INSERT INTO invoices (
             invoice_no,invoice_date,due_date,po_number,po_date,customer_id,customer_name,customer_phone,
             customer_gstin,customer_address,customer_state,contact_person,place_of_supply,
             waybill_no,lr_no,delivery_note,vehicle_no,shipping_method,is_interstate,
             gross_total,discount_total,shipping_charge,shipping_gst_rate,shipping_tax,
             subtotal,cgst_total,sgst_total,igst_total,round_off,grand_total,paid_amount,balance_amount,
-            payment_mode,notes,created_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            payment_mode,notes,created_at,bill_type
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             invoice_no, invoice_date, str(data.get("due_date") or "").strip(),
             str(data.get("po_number") or "").strip(), str(data.get("po_date") or "").strip(),
             customer_id, customer_name, customer_phone, customer_gstin, customer_address, customer_state,
@@ -620,7 +678,7 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
             str(data.get("shipping_method") or "").strip(), int(inter_state),
             gross_total, discount_total, shipping_charge, shipping_gst_rate, shipping_tax,
             subtotal, cgst_total, sgst_total, igst_total, round_off, grand_total, paid, balance,
-            payment_mode, str(data.get("notes") or ""), now(),
+            payment_mode, str(data.get("notes") or ""), now(), bill_type,
         ))
         invoice_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         for line in lines:
@@ -634,11 +692,11 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
                 line["discount_amount"], line["taxable_value"], line["cgst_rate"], line["cgst_amount"],
                 line["sgst_rate"], line["sgst_amount"], line["igst_rate"], line["igst_amount"], line["line_total"],
             ))
-            con.execute("UPDATE products SET stock_qty = stock_qty - ?, updated_at = ? WHERE id = ?", (line["quantity"], now(), line["product_id"]))
+            con.execute(f"UPDATE products SET {stock_col} = {stock_col} - ?, updated_at = ? WHERE id = ?", (line["quantity"], now(), line["product_id"]))
         if customer_id and balance:
             con.execute("UPDATE customers SET outstanding = outstanding + ? WHERE id = ?", (balance, customer_id))
         if paid:
-            con.execute("INSERT INTO payments (payment_date,customer_id,customer_name,invoice_id,amount,payment_mode,reference_no,notes,created_at) VALUES (?,?,?,?,?,?,?,?,?)", (invoice_date, customer_id, customer_name, invoice_id, paid, payment_mode, str(data.get("reference_no") or ""), "Bill payment", now()))
+            con.execute("INSERT INTO payments (payment_date,customer_id,customer_name,invoice_id,amount,payment_mode,reference_no,notes,created_at,bill_type) VALUES (?,?,?,?,?,?,?,?,?,?)", (invoice_date, customer_id, customer_name, invoice_id, paid, payment_mode, str(data.get("reference_no") or ""), "Bill payment", now(), bill_type))
         result = invoice_detail(con, invoice_id)
     return result
 
@@ -658,6 +716,9 @@ def list_invoices(query: dict[str, list[str]]) -> list[dict[str, Any]]:
         clauses.append("invoice_date >= ?"); values.append(query["from"][0])
     if query.get("to"):
         clauses.append("invoice_date <= ?"); values.append(query["to"][0])
+    mode = mode_of((query.get("mode") or [""])[0])
+    if mode != "all":
+        clauses.append("bill_type = ?"); values.append(mode)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     with db() as con:
         return rows(con.execute("SELECT * FROM invoices" + where + " ORDER BY id DESC LIMIT 500", values))
@@ -667,8 +728,10 @@ def create_purchase(data: dict[str, Any]) -> dict[str, Any]:
     entries = data.get("items") or []
     if not entries:
         raise ValueError("Add at least one purchase item")
+    quick = str(data.get("bill_type") or "").lower() == "quick"  # non-GST purchase: no tax, own number series and stock
+    stock_col = "stock_quick" if quick else "stock_qty"
     vendor_name = require(data.get("vendor_name"), "Vendor name")
-    vendor_gstin = gstin(data.get("vendor_gstin"))
+    vendor_gstin = "" if quick else gstin(data.get("vendor_gstin"))
     paid_amount = non_negative(data.get("paid_amount"), "Paid amount")
     with db(write=True) as con:
         resolved = []
@@ -676,10 +739,10 @@ def create_purchase(data: dict[str, Any]) -> dict[str, Any]:
             product_id = raw.get("product_id")
             product = one(con.execute("SELECT * FROM products WHERE id = ?", (product_id,))) if product_id else None
             if not product:
-                rate = non_negative(raw.get("gst_rate"), "GST rate")
+                rate = 5.0 if quick else non_negative(raw.get("gst_rate"), "GST rate")  # product's own GST rate, used when sold on a GST bill
                 new_id = insert_product(con, product_fields({"name": raw.get("product_name"), "barcode": raw.get("barcode"), "hsn": raw.get("hsn"), "unit": raw.get("unit", "kg"), "purchase_price": raw.get("unit_price"), "sale_price": raw.get("sale_price", raw.get("unit_price")), "stock_qty": 0, "cgst_rate": rate / 2, "sgst_rate": rate / 2, "igst_rate": rate}))
                 product = one(con.execute("SELECT * FROM products WHERE id = ?", (new_id,))) or {}
-            qty, price, rate = money(raw.get("quantity"), "Quantity"), non_negative(raw.get("unit_price"), "Purchase rate"), non_negative(raw.get("gst_rate"), "GST rate")
+            qty, price, rate = money(raw.get("quantity"), "Quantity"), non_negative(raw.get("unit_price"), "Purchase rate"), 0.0 if quick else non_negative(raw.get("gst_rate"), "GST rate")
             if qty <= 0:
                 raise ValueError("Purchase quantity must be greater than zero")
             taxable = money(qty * price)
@@ -687,20 +750,42 @@ def create_purchase(data: dict[str, Any]) -> dict[str, Any]:
         subtotal = money(sum(item["quantity"] * item["unit_price"] for item in resolved))
         total = money(sum(item["line_total"] for item in resolved))
         settings = one(con.execute("SELECT invoice_prefix FROM settings WHERE id = 1")) or {"invoice_prefix": "RRM"}
-        purchase_no = next_number(con, "purchases", "purchase_no", f"{settings['invoice_prefix']}P")
-        con.execute("INSERT INTO purchases (purchase_no,vendor_name,vendor_gstin,bill_date,subtotal,tax_total,grand_total,paid_amount,notes,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)", (purchase_no, vendor_name, vendor_gstin, str(data.get("bill_date") or india_now().date().isoformat()), subtotal, money(total - subtotal), total, paid_amount, str(data.get("notes") or ""), now()))
+        purchase_no = next_number(con, "purchases", "purchase_no", "QP" if quick else f"{settings['invoice_prefix']}P")
+        con.execute("INSERT INTO purchases (purchase_no,vendor_name,vendor_gstin,bill_date,subtotal,tax_total,grand_total,paid_amount,notes,created_at,bill_type) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (purchase_no, vendor_name, vendor_gstin, str(data.get("bill_date") or india_now().date().isoformat()), subtotal, money(total - subtotal), total, paid_amount, str(data.get("notes") or ""), now(), "quick" if quick else "gst"))
         purchase_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         for item in resolved:
             product = item["product"]
             con.execute("INSERT INTO purchase_items (purchase_id,product_id,product_name,hsn,quantity,unit_price,gst_rate,line_total) VALUES (?,?,?,?,?,?,?,?)", (purchase_id, product["id"], product["name"], product["hsn"], item["quantity"], item["unit_price"], item["gst_rate"], item["line_total"]))
-            con.execute("UPDATE products SET stock_qty = stock_qty + ?, purchase_price = ?, updated_at = ? WHERE id = ?", (item["quantity"], item["unit_price"], now(), product["id"]))
+            con.execute(f"UPDATE products SET {stock_col} = {stock_col} + ?, purchase_price = ?, updated_at = ? WHERE id = ?", (item["quantity"], item["unit_price"], now(), product["id"]))
         result = one(con.execute("SELECT * FROM purchases WHERE id = ?", (purchase_id,)))
     return result or {}
 
 
-def list_purchases() -> list[dict[str, Any]]:
+def list_purchases(mode: str = "all") -> list[dict[str, Any]]:
+    f, fp = bill_filter(mode_of(mode))
     with db() as con:
-        return rows(con.execute("SELECT * FROM purchases ORDER BY id DESC LIMIT 300"))
+        return rows(con.execute(f"SELECT * FROM purchases WHERE 1 = 1{f} ORDER BY id DESC LIMIT 300", fp))
+
+
+def transfer_stock(data: dict[str, Any]) -> dict[str, Any]:
+    """Move quantity between a product's GST stock and its Non-GST stock."""
+    direction = str(data.get("direction") or "")
+    if direction not in ("gst_to_quick", "quick_to_gst"):
+        raise ValueError("Choose a transfer direction")
+    source, target = ("stock_qty", "stock_quick") if direction == "gst_to_quick" else ("stock_quick", "stock_qty")
+    qty = money(data.get("quantity"), "Quantity")
+    if qty <= 0:
+        raise ValueError("Transfer quantity must be greater than zero")
+    with db(write=True) as con:
+        product = one(con.execute("SELECT * FROM products WHERE id = ? AND active = 1", (int(data.get("product_id") or 0),)))
+        if not product:
+            raise ValueError("Product not found")
+        if money(product[source]) < qty:
+            raise ValueError(f"Only {product[source]:g} {product['unit']} available in {'GST' if source == 'stock_qty' else 'Non-GST'} stock")
+        con.execute(f"UPDATE products SET {source} = {source} - ?, {target} = {target} + ?, updated_at = ? WHERE id = ?", (qty, qty, now(), product["id"]))
+        result = one(con.execute("SELECT * FROM products WHERE id = ?", (product["id"],))) or {}
+    result["stock_gst"], result["stock_all"] = result["stock_qty"], money(result["stock_qty"] + result["stock_quick"])
+    return result
 
 
 def create_payment(data: dict[str, Any]) -> dict[str, Any]:
@@ -717,28 +802,34 @@ def create_payment(data: dict[str, Any]) -> dict[str, Any]:
         if amount > money(customer["outstanding"]):
             raise ValueError("Payment is greater than the customer's outstanding balance")
         con.execute("UPDATE customers SET outstanding = outstanding - ? WHERE id = ?", (amount, customer_id))
-        con.execute("INSERT INTO payments (payment_date,customer_id,customer_name,invoice_id,amount,payment_mode,reference_no,notes,created_at) VALUES (?,?,?,?,?,?,?,?,?)", (str(data.get("payment_date") or india_now().date().isoformat()), customer_id, customer["name"], data.get("invoice_id") or None, amount, str(data.get("payment_mode") or "Cash"), str(data.get("reference_no") or ""), str(data.get("notes") or ""), now()))
+        con.execute("INSERT INTO payments (payment_date,customer_id,customer_name,invoice_id,amount,payment_mode,reference_no,notes,created_at,bill_type) VALUES (?,?,?,?,?,?,?,?,?,?)", (str(data.get("payment_date") or india_now().date().isoformat()), customer_id, customer["name"], data.get("invoice_id") or None, amount, str(data.get("payment_mode") or "Cash"), str(data.get("reference_no") or ""), str(data.get("notes") or ""), now(), "quick" if mode_of(data.get("mode"), "gst") == "quick" else "gst"))
         payment_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         result = one(con.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)))
     return result or {}
 
 
-def list_payments() -> list[dict[str, Any]]:
+def list_payments(mode: str = "all") -> list[dict[str, Any]]:
+    f, fp = bill_filter(mode_of(mode))
     with db() as con:
-        return rows(con.execute("SELECT * FROM payments ORDER BY id DESC LIMIT 500"))
+        return rows(con.execute(f"SELECT * FROM payments WHERE 1 = 1{f} ORDER BY id DESC LIMIT 500", fp))
 
 
 def reports(query: dict[str, list[str]]) -> dict[str, Any]:
     date_from = (query.get("from") or [india_now().replace(day=1).date().isoformat()])[0]
     date_to = (query.get("to") or [india_now().date().isoformat()])[0]
+    mode = mode_of((query.get("mode") or [""])[0])
+    f, fp = bill_filter(mode)
+    fi, _ = bill_filter(mode, "i.bill_type")
     with db() as con:
-        sales = one(con.execute("SELECT COUNT(*) invoices, COALESCE(SUM(subtotal),0) taxable, COALESCE(SUM(cgst_total + sgst_total + igst_total),0) gst, COALESCE(SUM(grand_total),0) total FROM invoices WHERE invoice_date BETWEEN ? AND ?", (date_from, date_to))) or {}
-        purchases = one(con.execute("SELECT COUNT(*) bills, COALESCE(SUM(grand_total),0) total FROM purchases WHERE bill_date BETWEEN ? AND ?", (date_from, date_to))) or {}
-        payments = one(con.execute("SELECT COALESCE(SUM(amount),0) total FROM payments WHERE payment_date BETWEEN ? AND ?", (date_from, date_to))) or {}
+        sales = one(con.execute(f"SELECT COUNT(*) invoices, COALESCE(SUM(subtotal),0) taxable, COALESCE(SUM(cgst_total + sgst_total + igst_total),0) gst, COALESCE(SUM(grand_total),0) total FROM invoices WHERE invoice_date BETWEEN ? AND ?{f}", (date_from, date_to, *fp))) or {}
+        purchases = one(con.execute(f"SELECT COUNT(*) bills, COALESCE(SUM(grand_total),0) total FROM purchases WHERE bill_date BETWEEN ? AND ?{f}", (date_from, date_to, *fp))) or {}
+        payments = one(con.execute(f"SELECT COALESCE(SUM(amount),0) total FROM payments WHERE payment_date BETWEEN ? AND ?{f}", (date_from, date_to, *fp))) or {}
         receivable = one(con.execute("SELECT COALESCE(SUM(outstanding),0) total FROM customers")) or {}
-        gst = rows(con.execute("SELECT hsn, SUM(taxable_value) taxable_value, SUM(cgst_amount) cgst, SUM(sgst_amount) sgst, SUM(igst_amount) igst FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.invoice_date BETWEEN ? AND ? GROUP BY hsn ORDER BY taxable_value DESC", (date_from, date_to)))
-        invoices = rows(con.execute("SELECT id, invoice_no, invoice_date, customer_name, customer_gstin, subtotal, cgst_total, sgst_total, igst_total, grand_total FROM invoices WHERE invoice_date BETWEEN ? AND ? ORDER BY invoice_date DESC", (date_from, date_to)))
-    return {"from": date_from, "to": date_to, "sales": sales, "purchases": purchases, "payments": payments, "receivable": receivable, "gst": gst, "invoices": invoices}
+        # The GST return table only ever covers GST bills; quick (non-GST) bills have no tax to report.
+        gst = rows(con.execute("SELECT hsn, SUM(taxable_value) taxable_value, SUM(cgst_amount) cgst, SUM(sgst_amount) sgst, SUM(igst_amount) igst FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.invoice_date BETWEEN ? AND ? AND i.bill_type = 'gst' GROUP BY hsn ORDER BY taxable_value DESC", (date_from, date_to))) if mode != "quick" else []
+        invoices = rows(con.execute(f"SELECT id, invoice_no, invoice_date, customer_name, customer_gstin, subtotal, cgst_total, sgst_total, igst_total, grand_total, bill_type FROM invoices i WHERE invoice_date BETWEEN ? AND ?{fi} ORDER BY invoice_date DESC", (date_from, date_to, *fp)))
+        by_type = rows(con.execute("SELECT bill_type, COUNT(*) invoices, COALESCE(SUM(grand_total),0) total FROM invoices WHERE invoice_date BETWEEN ? AND ? GROUP BY bill_type", (date_from, date_to)))
+    return {"mode": mode, "from": date_from, "to": date_to, "sales": sales, "purchases": purchases, "payments": payments, "receivable": receivable, "gst": gst, "invoices": invoices, "by_type": by_type}
 
 
 def removable_drives() -> list[dict[str, str]]:
@@ -871,6 +962,7 @@ def restore_backup(data: dict[str, Any]) -> dict[str, Any]:
 # ---------- license ----------
 # Licenses are created by licensor/licensor.py (not shipped). The POS holds only
 # the public key, so it can verify a license file but never create one.
+LICENSE_REQUIRED = False  # set to True to make the POS ask for a license again
 LICENSE_PRODUCT = "rajamani-pos"
 LICENSE_PUBLIC_KEY = b"""-----BEGIN PUBLIC KEY-----
 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVor/Uq2lhfw9f3zpt+2f40nacyn2
@@ -1080,6 +1172,8 @@ def license_binding(payload: dict[str, Any]) -> str:
 
 def license_status() -> dict[str, Any]:
     global _license
+    if not LICENSE_REQUIRED:
+        return {"valid": True, "required": False}
     if _license is None:
         if not LICENSE_PATH.exists():
             return {"valid": False, "reason": "No license installed. Upload the license file to activate the POS."}
@@ -1178,14 +1272,14 @@ class API(BaseHTTPRequestHandler):
             if not self.licensed(route): return
             if route == "/health": result = {"ok": True, "data_directory": str(DATA_DIR)}
             elif route == "/license": result = license_status()
-            elif route == "/dashboard": result = dashboard()
-            elif route == "/products": result = list_products((query.get("q") or [""])[0])
+            elif route == "/dashboard": result = dashboard((query.get("mode") or ["all"])[0])
+            elif route == "/products": result = list_products((query.get("q") or [""])[0], (query.get("mode") or ["gst"])[0])
             elif route == "/customers": result = list_customers((query.get("q") or [""])[0])
             elif route == "/invoices": result = list_invoices(query)
             elif route == "/invoices/detail":
                 with db() as con: result = invoice_detail(con, int((query.get("id") or ["0"])[0]))
-            elif route == "/purchases": result = list_purchases()
-            elif route == "/payments": result = list_payments()
+            elif route == "/purchases": result = list_purchases((query.get("mode") or ["all"])[0])
+            elif route == "/payments": result = list_payments((query.get("mode") or ["all"])[0])
             elif route == "/reports": result = reports(query)
             elif route == "/settings": result = get_settings()
             elif route == "/backup/drives": result = removable_drives()
@@ -1209,6 +1303,7 @@ class API(BaseHTTPRequestHandler):
             elif route == "/invoices": result = create_invoice(data)
             elif route == "/purchases": result = create_purchase(data)
             elif route == "/payments": result = create_payment(data)
+            elif route == "/stock/transfer": result = transfer_stock(data)
             elif route == "/settings": result = save_settings(data)
             elif route == "/backup/create": result = create_backup(data)
             elif route == "/backup/restore": result = restore_backup(data)

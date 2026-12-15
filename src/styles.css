@@ -239,6 +239,7 @@ code { padding: 2px 6px; border-radius: 4px; color: var(--accent-dark); backgrou
 .backup-hero ul { margin: 14px 0 0; padding-left: 18px; color: var(--ink-2); font-size: 13.5px; line-height: 1.9; }
 .shield { display: grid; place-items: center; flex: 0 0 auto; width: 52px; height: 52px; border-radius: 8px; color: #fff; background: var(--accent); font-size: 26px; }
 .settings-form { max-width: 760px; }
+.settings-main { display: grid; gap: 22px; align-content: start; min-width: 0; }
 .connection-error { min-height: 320px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center; }
 .connection-error h2 { margin: 0; font-size: 20px; font-weight: 750; }
 .connection-error p { margin: 0; max-width: 520px; color: var(--muted); font-size: 14px; }
@@ -825,3 +826,28 @@ label:has(#license-file) { cursor: pointer; }
 .cart-customer .cart-meta .text-button { min-height: 38px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
 #pay-result:empty, #bill-issue:empty { display: none; }
 .license-actions { display: flex; gap: 10px; justify-content: center; }
+
+
+/* ==========================================================================
+   Bill mode: With GST / Without GST / All
+   ========================================================================== */
+.mode-switch { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.mode-switch button { padding: 7px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-2); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+.mode-switch button:hover { background: var(--chip); }
+.mode-switch button.on { color: #fff; background: var(--green); }
+.mode-switch.mode-quick button.on { background: var(--amber); }
+.mode-switch.mode-all button.on { background: var(--ink-2); }
+.mode-switch kbd { margin: 0 6px 0 8px; }
+.tag.quick { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 4px; color: var(--amber); background: var(--amber-soft); font-size: 11px; font-weight: 800; vertical-align: middle; }
+.shell.mode-quick .sidebar .nav-item.active { box-shadow: inset 3px 0 0 var(--amber); }
+.all-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.all-bills { padding: 22px; max-width: 1180px; margin: 0 auto; }
+.type-strip { display: flex; flex-wrap: wrap; gap: 8px 32px; padding: 14px 20px; color: var(--ink-2); font-size: 14px; }
+.transfer-form { align-self: start; }
+@media (max-width: 1100px) { .mode-switch kbd { display: none; } }
+
+.logo-row { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
+.logo-preview { max-width: 240px; max-height: 120px; padding: 10px; border: 1px dashed var(--line); border-radius: 8px; background: #fff; }
+.logo-preview.empty { display: grid; place-items: center; min-width: 160px; min-height: 70px; color: var(--muted); font-size: 13px; }
+.logo-actions { display: flex; align-items: center; gap: 14px; }
+.file-button { display: inline-block; cursor: pointer; }

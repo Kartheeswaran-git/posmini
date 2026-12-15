@@ -97,8 +97,8 @@ Install the setup exe on a clean PC, or on the build PC, and check each item:
 - [ ] App opens and shows **License required**.
 - [ ] Upload a license made with the licensor (section 7): the POS opens.
 - [ ] Set the PC clock 1 day wrong while online: the POS locks with the correct GMT time. Fix the clock and click **Try again**.
-- [ ] **Settings → Printers**: both printers are listed. Choose the 3-inch and A4 printers and save.
-- [ ] Make a bill, then print the **3-inch** and **A4** copies. They print directly with no dialog. Check paper size and margins.
+- [ ] **Settings → Printers**: for driverless TVS RP 4230 printing, pick it under *Direct USB — ESC/POS* (needs WinUSB via Zadig once) and press *Print test page*. Both Windows printers are also listed. Choose the 4-inch and A4 printers and save.
+- [ ] Make a bill, then print the **4-inch** and **A4** copies. They print directly with no dialog. Check paper size and margins.
 - [ ] **Backup**: insert a pen drive, click *Refresh drives*, create a backup, then restore it with the same password.
 
 Customer data is stored in `%LOCALAPPDATA%\RajamaniRiceMillPOS\`: the database, `license.lic`, `license.seen`, and the restore safety copies. Uninstalling the app does not delete this folder.
@@ -141,4 +141,5 @@ If you ever run `licensor.py init` again, it makes a **new** key pair. You must 
 | Backup says *Backup encryption is unavailable* | `cryptography` was missing when building. Same fix as above. |
 | Pen drive not listed under Backup | Only drives Windows reports as *removable* are listed. Most pen drives are; USB hard disks often are not. |
 | Print error *Printer "…" is not available* | Switch the printer on, or choose it again in **Settings → Printers**. |
+| *Cannot open the USB printer* (direct USB) | Windows bound its own driver to the printer. Run [Zadig](https://zadig.akeo.ie), choose the TVS RP 4230 (Options → List All Devices), install the **WinUSB** driver once, then reopen **Settings → Printers**. |
 | Bills open the print dialog instead of printing directly | No printer is selected for that bill size in **Settings → Printers**. |
