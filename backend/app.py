@@ -212,6 +212,7 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "thermal_printer": "TEXT NOT NULL DEFAULT ''",
         "a4_printer": "TEXT NOT NULL DEFAULT ''",
         "usb_columns": "TEXT NOT NULL DEFAULT '64'",
+        "usb_margin": "TEXT NOT NULL DEFAULT '3'",
         "logo": "TEXT NOT NULL DEFAULT ''",
         "usb_cut": "TEXT NOT NULL DEFAULT '1'",
     },
@@ -317,7 +318,7 @@ def get_settings() -> dict[str, Any]:
 
 
 def save_settings(data: dict[str, Any]) -> dict[str, Any]:
-    allowed = ["business_name", "tagline", "address", "phone", "email", "website", "gstin", "state", "state_code", "fiscal_year", "invoice_prefix", "invoice_terms", "thermal_printer", "a4_printer", "usb_columns", "usb_cut", "logo"]
+    allowed = ["business_name", "tagline", "address", "phone", "email", "website", "gstin", "state", "state_code", "fiscal_year", "invoice_prefix", "invoice_terms", "thermal_printer", "a4_printer", "usb_columns", "usb_margin", "usb_cut", "logo"]
     fields = {key: str(data[key]).strip() for key in allowed if key in data}
     if "business_name" in fields:
         require(fields["business_name"], "Business name")
@@ -334,6 +335,9 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
     if "usb_columns" in fields:
         if not fields["usb_columns"].isdigit() or not 32 <= int(fields["usb_columns"]) <= 100:
             raise ValueError("Characters per line must be a number from 32 to 100")
+    if "usb_margin" in fields:
+        if not fields["usb_margin"].isdigit() or int(fields["usb_margin"]) > 20:
+            raise ValueError("Left margin must be a number from 0 to 20")
     if "usb_cut" in fields:
         fields["usb_cut"] = "1" if fields["usb_cut"] in ("1", "on", "true") else "0"
     if not fields:

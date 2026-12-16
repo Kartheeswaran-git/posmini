@@ -1424,12 +1424,13 @@ function printerForm(settings: RecordData): string {
     return `<label>${label}<select name="${name}"><option value="">Show print dialog</option>${missing}${withUsb && usb.length ? `<optgroup label="Direct USB — ESC/POS, no driver">${direct}</optgroup>` : ""}${windows ? `<optgroup label="Windows printers">${windows}</optgroup>` : ""}</select></label>`;
   };
   const columns = String(settings.usb_columns || "64");
+  const margin = String(settings.usb_margin ?? "3");
   const cut = String(settings.usb_cut || "1") === "1";
   const usbSelected = String(settings.thermal_printer || "").startsWith(USB_PREFIX);
   const hint = !isTauri() ? "Direct USB printing works in the desktop app only."
     : usb.length ? ""
     : "No USB receipt printer found. Connect the TVS RP 4230 by USB, switch it on and reopen this page. On Windows, bind the WinUSB driver to it once with Zadig (zadig.akeo.ie).";
-  return `<form id="printer-form" class="form-grid one">${choice("thermal_printer", "4-inch bill printer", true)}${choice("a4_printer", "A4 invoice printer", false)}${hint ? `<p class="notice">${hint}</p>` : ""}<div class="form-grid two"><label>Characters per line <small>(USB bill)</small><input name="usb_columns" type="number" min="32" max="100" value="${escape(columns)}"></label><label>Paper cut after bill<select name="usb_cut"><option value="1"${cut ? " selected" : ""}>Cut</option><option value="0"${cut ? "" : " selected"}>Don't cut</option></select></label></div><button class="primary">Save printers</button>${isTauri() && usb.length ? `<button type="button" class="secondary" id="usb-test"${usbSelected ? "" : " disabled"} title="Choose and save a USB printer first">Print test page</button>` : ""}</form>`;
+  return `<form id="printer-form" class="form-grid one">${choice("thermal_printer", "4-inch bill printer", true)}${choice("a4_printer", "A4 invoice printer", false)}${hint ? `<p class="notice">${hint}</p>` : ""}<div class="form-grid three"><label>Left margin <small>(characters)</small><input name="usb_margin" type="number" min="0" max="20" value="${escape(margin)}"></label><label>Characters per line <small>(USB bill)</small><input name="usb_columns" type="number" min="32" max="100" value="${escape(columns)}"></label><label>Paper cut after bill<select name="usb_cut"><option value="1"${cut ? " selected" : ""}>Cut</option><option value="0"${cut ? "" : " selected"}>Don't cut</option></select></label></div><button class="primary">Save printers</button>${isTauri() && usb.length ? `<button type="button" class="secondary" id="usb-test"${usbSelected ? "" : " disabled"} title="Choose and save a USB printer first">Print test page</button>` : ""}</form>`;
 }
 
 // ---------- actions ----------
@@ -1981,7 +1982,7 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 async function prepareLogo(file: File): Promise<string> {
   const url = URL.createObjectURL(file);
   try {
-    const image = await loadImage(url);
+    const image = trimWhite(await loadImage(url));
     const scale = Math.min(1, LOGO_MAX_WIDTH / image.width, 200 / image.height);
     const width = Math.max(8, Math.round(image.width * scale)), height = Math.max(1, Math.round(image.height * scale));
     const canvas = document.createElement("canvas");
@@ -1999,9 +2000,32 @@ async function prepareLogo(file: File): Promise<string> {
   } finally { URL.revokeObjectURL(url); }
 }
 
+/** Cuts away the white space around the picture, so it does not become blank paper on every bill. */
+function trimWhite(source: HTMLImageElement | HTMLCanvasElement): HTMLCanvasElement {
+  const full = document.createElement("canvas");
+  full.width = source.width; full.height = source.height;
+  const context = full.getContext("2d")!;
+  context.fillStyle = "#fff"; context.fillRect(0, 0, full.width, full.height);
+  context.drawImage(source, 0, 0);
+  const pixels = context.getImageData(0, 0, full.width, full.height).data;
+  let top = full.height, left = full.width, right = -1, bottom = -1;
+  for (let y = 0; y < full.height; y++) {
+    for (let x = 0; x < full.width; x++) {
+      const i = (y * full.width + x) * 4;
+      if (pixels[i] * 0.299 + pixels[i + 1] * 0.587 + pixels[i + 2] * 0.114 >= 160) continue;
+      top = Math.min(top, y); bottom = Math.max(bottom, y); left = Math.min(left, x); right = Math.max(right, x);
+    }
+  }
+  if (right < 0) return full;
+  const cropped = document.createElement("canvas");
+  cropped.width = right - left + 1; cropped.height = bottom - top + 1;
+  cropped.getContext("2d")!.drawImage(full, left, top, cropped.width, cropped.height, 0, 0, cropped.width, cropped.height);
+  return cropped;
+}
+
 /** ESC/POS raster bytes (GS v 0) for the stored logo, sent in bands so small printer buffers cope. */
 async function logoRaster(dataUrl: string): Promise<number[]> {
-  const image = await loadImage(dataUrl);
+  const image = trimWhite(await loadImage(dataUrl)); // also trims logos saved before trimming existed
   const bytesPerRow = Math.ceil(image.width / 8), width = bytesPerRow * 8, height = image.height;
   const canvas = document.createElement("canvas");
   canvas.width = width; canvas.height = height;
@@ -2039,6 +2063,8 @@ async function uploadLogo(input: HTMLInputElement): Promise<void> {
 
 // ---------- direct USB printing (ESC/POS) ----------
 const USB_PREFIX = "usb:";
+const DOTS_PER_CHAR = 12;
+const PAPER_CHARS = 69; // the 4-inch head is 832 dots wide
 
 async function listUsbPrinters(): Promise<UsbPrinter[]> {
   if (!isTauri()) return [];
@@ -2048,7 +2074,11 @@ async function listUsbPrinters(): Promise<UsbPrinter[]> {
 /** Builds raw ESC/POS bytes. Text is plain ASCII: the printer's built-in code page has no ₹ or Tamil glyphs. */
 class EscPos {
   private bytes: number[] = [0x1b, 0x40]; // ESC @ : reset
-  constructor(readonly cols: number) {}
+  constructor(readonly cols: number, margin = 0) {
+    // GS L = left margin, GS W = print width (dots; one character is 12). Centred lines and the logo then centre over the text.
+    const left = margin * DOTS_PER_CHAR, width = cols * DOTS_PER_CHAR;
+    this.bytes.push(0x1d, 0x4c, left & 0xff, left >> 8, 0x1d, 0x57, width & 0xff, width >> 8);
+  }
   /** Raw bytes, e.g. a raster image. */
   bytesOut(values: number[]): this { for (const value of values) this.bytes.push(value); return this; }
   private raw(...values: number[]): this { this.bytes.push(...values); return this; }
@@ -2088,17 +2118,19 @@ class EscPos {
   done(): Uint8Array { return Uint8Array.from(this.bytes); }
 }
 
-function escPosSettings(): { cols: number; cut: boolean } {
-  const cols = Math.round(n(state.settings?.usb_columns));
-  return { cols: cols >= 32 && cols <= 100 ? cols : 64, cut: String(state.settings?.usb_cut ?? "1") !== "0" };
+function escPosSettings(): { cols: number; margin: number; cut: boolean } {
+  const saved = Math.round(n(state.settings?.usb_columns));
+  const margin = Math.min(Math.max(Math.round(n(state.settings?.usb_margin ?? 3)), 0), 20);
+  const cols = saved >= 32 && saved <= 100 ? saved : 64;
+  return { cols: Math.min(cols, PAPER_CHARS - margin), margin, cut: String(state.settings?.usb_cut ?? "1") !== "0" };
 }
 
 const plain = (value: unknown) => number(value);
 const money = (value: unknown) => new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n(value));
 
 async function buildEscPosInvoice(invoice: Invoice): Promise<Uint8Array> {
-  const { cols, cut } = escPosSettings();
-  const p = new EscPos(cols);
+  const { cols, margin, cut } = escPosSettings();
+  const p = new EscPos(cols, margin);
   const business = invoice.business || {};
   p.align("center");
   if (business.logo) { try { p.bytesOut(await logoRaster(String(business.logo))).line(); } catch { /* print without the logo */ } }
@@ -2129,7 +2161,7 @@ async function buildEscPosInvoice(invoice: Invoice): Promise<Uint8Array> {
   p.pair("TOTAL", `Rs.${money(invoice.grand_total)}`, half).big(false).bold(false);
   if (n(invoice.paid_amount)) p.pair(`Paid (${invoice.payment_mode})`, money(invoice.paid_amount));
   if (n(invoice.balance_amount)) p.bold(true).pair("Balance due", money(invoice.balance_amount)).bold(false);
-  p.rule().align("center").line(isQuick(invoice) ? "Thank you" : "Thank you for your business").line(isQuick(invoice) ? "This is an estimate, not a tax invoice" : "Computer generated invoice").feed(cut ? 3 : 5);
+  p.rule().align("center").line(isQuick(invoice) ? "Thank you" : "Thank you for your business").line(isQuick(invoice) ? "This is an estimate, not a tax invoice" : "Computer generated invoice").feed(cut ? 0 : 4);
   if (cut) p.cut();
   return p.done();
 }
@@ -2137,12 +2169,12 @@ async function buildEscPosInvoice(invoice: Invoice): Promise<Uint8Array> {
 async function testUsbPrinter(button: HTMLButtonElement): Promise<void> {
   const printer = String(state.settings?.thermal_printer || "");
   if (!printer.startsWith(USB_PREFIX)) return toast("Choose a USB printer and save first", "error");
-  const { cols, cut } = escPosSettings();
-  const p = new EscPos(cols);
+  const { cols, margin, cut } = escPosSettings();
+  const p = new EscPos(cols, margin);
   p.align("center");
   if (state.settings?.logo) { try { p.bytesOut(await logoRaster(String(state.settings.logo))).line(); } catch { /* no logo */ } }
   p.bold(true).big(true).line("TEST PRINT").big(false).bold(false).line(String(state.settings?.business_name || "Rajamani Rice Mill"));
-  p.align("left").rule("=").pair("Left", "Right").line("0123456789".repeat(Math.ceil(cols / 10)).slice(0, cols)).rule("=").align("center").line("Printer OK").feed(cut ? 3 : 5);
+  p.align("left").rule("=").pair("Left", "Right").line("0123456789".repeat(Math.ceil(cols / 10)).slice(0, cols)).rule("=").align("center").line("Printer OK").feed(cut ? 0 : 4);
   if (cut) p.cut();
   return busy(button, async () => {
     await invoke("usb_print", { printer: printer.slice(USB_PREFIX.length), data: Array.from(p.done()) });
