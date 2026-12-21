@@ -103,6 +103,7 @@ const PAGES: Record<Page, { title: string; description: string; label: string }>
 };
 
 const ICONS: Record<string, string> = {
+  calculator: '<rect x="5" y="3" width="14" height="18" rx="2.5"/><path d="M8.5 7.5h7M8.5 12h.01M12 12h.01M15.5 12h.01M8.5 16h.01M12 16h.01M15.5 16h.01"/>',
   dashboard: '<rect x="3.5" y="3.5" width="7" height="7" rx="3.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="3.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="3.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="3.5"/>',
   billing: '<path d="M5 8h14l-1.2 12.2a1 1 0 0 1-1 .8H7.2a1 1 0 0 1-1-.8L5 8Z"/><path d="M9 10V6.5a3 3 0 0 1 6 0V10"/>',
   reports: '<rect x="5" y="4" width="14" height="17" rx="2.5"/><path d="M9 3h6v3H9zM8.5 11h.01M11.5 11H16M8.5 15h.01M11.5 15H16"/>',
@@ -176,7 +177,7 @@ function toast(message: string, tone: Tone = "success"): void {
 // ---------- bill mode: With GST / Without GST / All ----------
 const MODE_KEY = "rajamani.pos.mode.v1";
 const MODE_ORDER: Mode[] = ["gst", "quick", "all"];
-const MODE_LABEL: Record<Mode, string> = { gst: "With GST", quick: "Without GST", all: "All" };
+const MODE_LABEL: Record<Mode, string> = { gst: "Sales", quick: "Q.Sales", all: "All" };
 
 function readMode(): Mode {
   try { const saved = localStorage.getItem(MODE_KEY); if (saved === "gst" || saved === "quick" || saved === "all") return saved; } catch { /* storage unavailable */ }
@@ -310,7 +311,7 @@ function posShell(): string {
       <div class="pos-keys"><span><kbd>F2</kbd>Search</span><span><kbd>F3</kbd>Customer</span><span><kbd>F4</kbd>Cash</span><span><kbd>F8</kbd>Hold</span><span><kbd>F9</kbd>Save</span><span><kbd>F6</kbd>Mode</span></div>
       <div class="pos-top-actions">
         ${state.loading ? `<span class="sync" aria-live="polite"><i class="spinner"></i></span>` : ""}
-        ${modeSwitch()}<span class="pos-clock" id="pos-clock">${clockFormat.format(new Date())}</span>
+        ${modeSwitch()}<button class="top-button calc-open" data-open-calc="1" title="Calculator & print slip (F7)">${icon("calculator")}<span>Calc</span></button><span class="pos-clock" id="pos-clock">${clockFormat.format(new Date())}</span>
         <button class="top-button exit" data-page="dashboard" title="Back to dashboard">${icon("exit")}<span>Exit POS</span></button>
       </div>
     </header>
@@ -444,7 +445,7 @@ function dashboardPage(): string {
   const topProducts = asRows(data.top_products).map(row => ({ label: String(row.name), value: n(row.amount), detail: `${rupees(row.amount)} · ${number(n(row.qty))} ${escape(row.unit)}` }));
   const topCustomers = asRows(data.top_customers).map(row => ({ label: String(row.name), value: n(row.amount), detail: `${rupees(row.amount)} · ${plural(row.count, "bill")}` }));
 
-  const recentTable = recent.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Customer</th><th>When</th><th>Mode</th><th class="right">Total</th><th class="right">Due</th><th></th></tr></thead><tbody>${recent.map(row => `<tr><td><b>${escape(row.invoice_no)}</b>${quickTag(row)}<small>${plural(row.item_count, "item")}</small></td><td>${escape(row.customer_name)}</td><td class="nowrap">${escape(timeAgo(row.created_at))}</td><td>${escape(row.payment_mode)}</td><td class="right"><b>${rupees(row.grand_total)}</b></td><td class="right">${n(row.balance_amount) ? `<span class="status due">${rupees(row.balance_amount)}</span>` : `<span class="status paid">Paid</span>`}</td><td class="right nowrap">${isQuick(row) ? "" : `<button class="text-button" data-print="a4" data-id="${row.id}">A4</button> · `}<button class="text-button" data-print="thermal" data-id="${row.id}">3"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No invoices yet", `<button class="primary" data-page="billing">Create your first bill</button>`);
+  const recentTable = recent.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Customer</th><th>When</th><th>Mode</th><th class="right">Total</th><th class="right">Due</th><th></th></tr></thead><tbody>${recent.map(row => `<tr><td><b>${escape(row.invoice_no)}</b>${quickTag(row)}<small>${plural(row.item_count, "item")}</small></td><td>${escape(row.customer_name)}</td><td class="nowrap">${escape(timeAgo(row.created_at))}</td><td>${escape(row.payment_mode)}</td><td class="right"><b>${rupees(row.grand_total)}</b></td><td class="right">${n(row.balance_amount) ? `<span class="status due">${rupees(row.balance_amount)}</span>` : `<span class="status paid">Paid</span>`}</td><td class="right nowrap">${isQuick(row) ? "" : `<button class="text-button" data-print="a4" data-id="${row.id}">A4</button> · `}<button class="text-button" data-print="thermal" data-id="${row.id}">${paperKey()}"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No invoices yet", `<button class="primary" data-page="billing">Create your first bill</button>`);
 
   const stockBody = `<div class="stock-pills"><span class="ok">${n(stock.in_stock)} in stock</span><span class="warn">${n(stock.low)} low</span><span class="bad">${n(stock.out_of_stock)} out</span></div>
     ${low.length ? `<div class="alert-list">${low.map(row => { const out = n(row.stock_qty) <= 0; return `<div class="alert-row"><div class="avatar ${out ? "red" : "amber"}">${out ? "×" : "!"}</div><div><b>${escape(row.name)}</b><span>${out ? `<span class="due">Out of stock</span>` : `${number(n(row.stock_qty))} ${escape(row.unit)} left`} · reorder at ${number(n(row.reorder_level))}</span></div></div>`; }).join("")}</div>` : `<div class="healthy">✓ Stock levels look healthy.</div>`}`;
@@ -507,7 +508,7 @@ const PAY_MODES = ["Cash", "UPI", "Card", "Bank Transfer", "Credit"];
 const DETAIL_KEYS: Array<keyof Bill> = ["customerGstin", "customerAddress", "placeOfSupply", "dueDate", "poNumber", "poDate", "contactPerson", "shippingMethod", "waybillNo", "lrNo", "deliveryNote", "vehicleNo", "notes"];
 
 const pos = {
-  modal: "" as "" | "details" | "saved" | "recent" | "held",
+  modal: "" as "" | "details" | "saved" | "recent" | "held" | "calc",
   lastSale: undefined as LastSale | undefined,
   held: [] as HeldBill[],
   draftRestored: false,
@@ -916,7 +917,7 @@ function billingPage(): string {
 /** "All" mode is for checking: every bill in one list, with buttons to start a new bill of either type. */
 function allBillsPage(): string {
   const rows = asRows(state.dashboard?.recent_invoices);
-  const body = rows.length ? `<div class="table-wrap"><table><thead><tr><th>Bill</th><th>Customer</th><th>When</th><th class="right">Total</th><th>Status</th><th></th></tr></thead><tbody>${rows.map(row => `<tr><td><b>${escape(row.invoice_no)}</b>${quickTag(row)}<small>${plural(row.item_count, "item")} · ${escape(row.payment_mode)}</small></td><td>${escape(row.customer_name)}</td><td class="nowrap">${escape(timeAgo(row.created_at))}</td><td class="right"><b>${rupees(row.grand_total)}</b></td><td>${n(row.balance_amount) > 0 ? `<span class="status due">Due ${rupees(row.balance_amount)}</span>` : `<span class="status paid">Paid</span>`}</td><td class="right nowrap">${isQuick(row) ? "" : `<button class="outline-button slim" data-print="a4" data-id="${row.id}">A4</button> `}<button class="primary slim" data-print="thermal" data-id="${row.id}">${icon("printer")}4"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No bills yet");
+  const body = rows.length ? `<div class="table-wrap"><table><thead><tr><th>Bill</th><th>Customer</th><th>When</th><th class="right">Total</th><th>Status</th><th></th></tr></thead><tbody>${rows.map(row => `<tr><td><b>${escape(row.invoice_no)}</b>${quickTag(row)}<small>${plural(row.item_count, "item")} · ${escape(row.payment_mode)}</small></td><td>${escape(row.customer_name)}</td><td class="nowrap">${escape(timeAgo(row.created_at))}</td><td class="right"><b>${rupees(row.grand_total)}</b></td><td>${n(row.balance_amount) > 0 ? `<span class="status due">Due ${rupees(row.balance_amount)}</span>` : `<span class="status paid">Paid</span>`}</td><td class="right nowrap">${isQuick(row) ? "" : `<button class="outline-button slim" data-print="a4" data-id="${row.id}">A4</button> `}<button class="primary slim" data-print="thermal" data-id="${row.id}">${icon("printer")}${paperKey()}"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No bills yet");
   return `<div class="all-bills"><section class="panel"><div class="panel-title"><div><h2>All bills</h2><p>Read-only check of GST and Without-GST bills together. Pick a mode to enter a new bill.</p></div><div class="all-actions"><button class="primary" data-mode="gst">New GST bill</button><button class="secondary" data-mode="quick">New quick bill (no GST)</button></div></div>${body}</section></div>`;
 }
 
@@ -941,12 +942,13 @@ function modalHtml(): string {
       const invoice = sale.invoice;
       return frame(isQuick(sale.invoice) ? "Estimate saved" : "Bill saved", `<div class="saved-hero"><div class="saved-check">${icon("check")}</div><p>${isQuick(sale.invoice) ? "Estimate" : "Invoice"}</p><h3>${escape(invoice.invoice_no)}</h3><strong>${rupees(invoice.grand_total)}</strong><span>${escape(invoice.customer_name)} · ${escape(invoice.payment_mode)}</span></div>
         <div class="saved-stats">${sale.change > 0 ? `<div class="good"><span>Change to return</span><b>${rupees(sale.change)}</b></div>` : ""}<div><span>Paid</span><b>${rupees(invoice.paid_amount)}</b></div><div class="${n(invoice.balance_amount) > 0 ? "bad" : ""}"><span>Balance due</span><b>${rupees(invoice.balance_amount)}</b></div></div>`,
-        `${isQuick(invoice) ? "" : `<button class="secondary" data-print="a4">${icon("expand")}A4 invoice</button>`}<button class="primary" data-print="thermal" id="print-thermal-now">${icon("printer")}Print 4-inch bill</button><button class="secondary" data-close-modal="1">New bill <kbd>Esc</kbd></button>`);
+        `${isQuick(invoice) ? "" : `<button class="secondary" data-print="a4">${icon("expand")}A4 invoice</button>`}<button class="primary" data-print="thermal" id="print-thermal-now">${icon("printer")}Print ${paper().label} bill</button><button class="secondary" data-close-modal="1">New bill <kbd>Esc</kbd></button>`);
     }
     case "recent": {
       const rows = (state.dashboard?.recent_invoices || []) as RecordData[];
-      return frame("Recent bills", rows.length ? `<div class="table-wrap"><table><thead><tr><th>Bill</th><th>Customer</th><th>Time</th><th class="right">Total</th><th>Status</th><th></th></tr></thead><tbody>${rows.map(row => `<tr><td><b>${escape(row.invoice_no)}</b>${quickTag(row)}<small>${n(row.item_count)} item${n(row.item_count) === 1 ? "" : "s"} · ${escape(row.payment_mode || "")}</small></td><td>${escape(row.customer_name)}</td><td>${escape(timeAgo(row.created_at))}</td><td class="right"><b>${rupees(row.grand_total)}</b></td><td>${n(row.balance_amount) > 0 ? `<span class="status due">Due ${rupees(row.balance_amount)}</span>` : `<span class="status paid">Paid</span>`}</td><td class="right nowrap">${isQuick(row) ? "" : `<button class="outline-button slim" data-print="a4" data-id="${row.id}">A4</button> `}<button class="primary slim" data-print="thermal" data-id="${row.id}">${icon("printer")}3"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No bills yet"), `<button class="secondary" data-page="reports">Open reports</button>`, true);
+      return frame("Recent bills", rows.length ? `<div class="table-wrap"><table><thead><tr><th>Bill</th><th>Customer</th><th>Time</th><th class="right">Total</th><th>Status</th><th></th></tr></thead><tbody>${rows.map(row => `<tr><td><b>${escape(row.invoice_no)}</b>${quickTag(row)}<small>${n(row.item_count)} item${n(row.item_count) === 1 ? "" : "s"} · ${escape(row.payment_mode || "")}</small></td><td>${escape(row.customer_name)}</td><td>${escape(timeAgo(row.created_at))}</td><td class="right"><b>${rupees(row.grand_total)}</b></td><td>${n(row.balance_amount) > 0 ? `<span class="status due">Due ${rupees(row.balance_amount)}</span>` : `<span class="status paid">Paid</span>`}</td><td class="right nowrap">${isQuick(row) ? "" : `<button class="outline-button slim" data-print="a4" data-id="${row.id}">A4</button> `}<button class="primary slim" data-print="thermal" data-id="${row.id}">${icon("printer")}${paperKey()}"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No bills yet"), `<button class="secondary" data-page="reports">Open reports</button>`, true);
     }
+    case "calc": return frame("Calculator", calcBodyHtml(), `<button class="secondary" data-calc-act="clear">Clear</button><button class="secondary" data-calc-act="add">+ Add row</button><button class="primary" data-calc-act="print">${icon("printer")}Print slip</button>`, true);
     case "held": return frame("Held bills", pos.held.length ? `<div class="held-list">${pos.held.map(held => `<div class="held-row"><span class="avatar-sm">${escape(initials(held.label))}</span><div><b>${escape(held.label)}</b><small>${held.lines.length} item${held.lines.length === 1 ? "" : "s"} · held ${escape(timeAgo(held.savedAt))}</small></div><strong>${rupees(held.total)}</strong><button class="primary slim" data-resume-held="${held.id}">Resume</button><button class="icon-button danger" data-delete-held="${held.id}" aria-label="Delete held bill">×</button></div>`).join("")}</div>` : empty("No held bills", "<p>Use Hold (F8) to park a bill and serve the next customer.</p>"), "");
     default: return "";
   }
@@ -1057,7 +1059,7 @@ function invoiceNote(item: CartItem): string {
 }
 
 async function saveInvoice(button: HTMLButtonElement): Promise<void> {
-  if (state.mode === "all") return toast("Switch to With GST or Without GST to enter a bill", "error");
+  if (state.mode === "all") return toast("Switch to Sales or Q.Sales to enter a bill", "error");
   if (!state.cart.length) return;
   const totals = cartTotals();
   const issues = billIssues(totals);
@@ -1276,8 +1278,8 @@ function stockPage(): string {
   const all = state.mode === "all";
   const stockLabel = state.mode === "quick" ? "Non-GST stock" : state.mode === "all" ? "Stock (total)" : "GST stock";
   return `<div class="list-layout"><section class="panel"><div class="panel-title"><div><h2>Product catalogue</h2><p>${state.products.length} active products</p></div><input id="stock-search" class="small-search" placeholder="Search name, barcode, HSN" value="${escape(state.stockQuery)}"></div>
-    <div class="table-wrap">${state.products.length ? `<table id="stock-table"><thead><tr><th>Product / barcode</th><th>HSN</th>${all ? "<th>GST stock</th><th>Non-GST</th><th>Total</th>" : "<th>Stock</th>"}<th>Reorder</th><th class="right">Purchase</th><th class="right">Sale</th><th></th></tr></thead><tbody>${state.products.map(product => `<tr data-search="${searchText(product.name, product.barcode, product.hsn)}" class="${n(product.stock_qty) <= n(product.reorder_level) ? "low-row" : ""} ${product.id === state.editingProductId ? "editing-row" : ""}"><td><b>${escape(product.name)}</b><small>${escape(product.barcode || "No barcode")}</small></td><td>${escape(product.hsn || "—")}</td>${all ? `<td>${number(product.stock_gst)} ${escape(product.unit)}</td><td>${number(product.stock_quick)} ${escape(product.unit)}</td><td><b>${number(product.stock_all)} ${escape(product.unit)}</b></td>` : `<td>${number(product.stock_qty)} ${escape(product.unit)}</td>`}<td>${number(product.reorder_level)}</td><td class="right">${rupees(product.purchase_price)}</td><td class="right">${rupees(product.sale_price)}</td><td class="right"><button class="text-button" data-edit-product="${product.id}">Edit</button></td></tr>`).join("")}</tbody></table>` : empty("No products yet", "<p>Add your first rice or by-product using the form.</p>")}</div></section>
-    <section class="panel product-form"><div class="panel-title"><div><h2>${editing ? "Edit product" : "Add product"}</h2><p>${editing ? `Editing ${escape(editing.name)}` : "Barcode, GST and opening stock"}</p></div>${editing ? `<button class="text-button" id="cancel-edit-product">Cancel</button>` : ""}</div><form id="product-form"><div class="form-grid one"><label>Product name<input name="name" required placeholder="e.g. Ponni Rice 25 kg" value="${p("name")}"></label><label>Barcode<input name="barcode" placeholder="Scan / type barcode" value="${p("barcode")}"></label><label>HSN / SAC<input name="hsn" placeholder="e.g. 10063010" value="${p("hsn")}"></label><div class="form-grid two"><label>Sold as<select name="unit">${options(Array.from(new Set(["bag", "kg", "pack", "pcs", "quintal", unit])), unit)}</select></label><label>Bag size (kg)<input name="bag_size" type="number" min="0" step="0.01" placeholder="e.g. 25 — only for bags" value="${editing ? escape(n(editing.bag_size) || bagSize(editing) || "") : ""}"></label></div><div class="form-grid two"><label>${editing ? "Current" : "Opening"} ${stockLabel}<input name="stock_qty" type="number" min="0" step="0.01" value="${p("stock_qty", 0)}"${all ? ' disabled title="Switch to With GST or Without GST to change stock"' : ""}></label></div><div class="form-grid two"><label>Reorder level<input name="reorder_level" type="number" min="0" step="0.01" value="${p("reorder_level", 0)}"></label><label>Purchase price<input name="purchase_price" type="number" min="0" step="0.01" value="${p("purchase_price", 0)}"></label></div><label>Sale price (before GST)<input name="sale_price" required type="number" min="0" step="0.01" value="${p("sale_price")}"></label><div class="form-grid three"><label>CGST %<input name="cgst_rate" type="number" min="0" step="0.01" value="${p("cgst_rate", 2.5)}"></label><label>SGST %<input name="sgst_rate" type="number" min="0" step="0.01" value="${p("sgst_rate", 2.5)}"></label><label>IGST %<input name="igst_rate" type="number" min="0" step="0.01" value="${p("igst_rate", 5)}"></label></div></div><button class="primary wide">${editing ? "Save changes" : "Add product"}</button></form></section>
+    <div class="table-wrap">${state.products.length ? `<table id="stock-table"><thead><tr><th>Product / barcode</th><th>HSN</th>${all ? "<th>GST stock</th><th>Non-GST</th><th>Total</th>" : "<th>Stock</th>"}<th>Reorder</th><th class="right">Purchase</th><th class="right">Sale</th><th></th></tr></thead><tbody>${state.products.map(product => `<tr data-search="${searchText(product.name, product.barcode, product.hsn)}" class="${n(product.stock_qty) <= n(product.reorder_level) ? "low-row" : ""} ${product.id === state.editingProductId ? "editing-row" : ""}"><td><b>${escape(product.name)}</b><small>${escape(product.barcode || "No barcode")}</small></td><td>${escape(product.hsn || "—")}</td>${all ? `<td>${number(product.stock_gst)} ${escape(product.unit)}</td><td>${number(product.stock_quick)} ${escape(product.unit)}</td><td><b>${number(product.stock_all)} ${escape(product.unit)}</b></td>` : `<td>${number(product.stock_qty)} ${escape(product.unit)}</td>`}<td>${number(product.reorder_level)}</td><td class="right">${rupees(product.purchase_price)}</td><td class="right">${rupees(product.sale_price)}</td><td class="right"><button class="text-button" data-edit-product="${product.id}">Edit</button><button class="text-button danger" data-delete-product="${product.id}">Delete</button></td></tr>`).join("")}</tbody></table>` : empty("No products yet", "<p>Add your first rice or by-product using the form.</p>")}</div></section>
+    <section class="panel product-form"><div class="panel-title"><div><h2>${editing ? "Edit product" : "Add product"}</h2><p>${editing ? `Editing ${escape(editing.name)}` : "Barcode, GST and opening stock"}</p></div>${editing ? `<button class="text-button" id="cancel-edit-product">Cancel</button>` : ""}</div><form id="product-form"><div class="form-grid one"><label>Product name<input name="name" required placeholder="e.g. Ponni Rice 25 kg" value="${p("name")}"></label><label>Barcode<input name="barcode" placeholder="Scan / type barcode" value="${p("barcode")}"></label><label>HSN / SAC<input name="hsn" placeholder="e.g. 10063010" value="${p("hsn")}"></label><div class="form-grid two"><label>Sold as<select name="unit">${options(Array.from(new Set(["bag", "kg", "pack", "pcs", "quintal", unit])), unit)}</select></label><label>Bag size (kg)<input name="bag_size" type="number" min="0" step="0.01" placeholder="e.g. 25 — only for bags" value="${editing ? escape(n(editing.bag_size) || bagSize(editing) || "") : ""}"></label></div><div class="form-grid two"><label>${editing ? "Current" : "Opening"} ${stockLabel}<input name="stock_qty" type="number" min="0" step="0.01" value="${p("stock_qty", 0)}"${all ? ' disabled title="Switch to Sales or Q.Sales to change stock"' : ""}></label></div><div class="form-grid two"><label>Reorder level<input name="reorder_level" type="number" min="0" step="0.01" value="${p("reorder_level", 0)}"></label><label>Purchase price<input name="purchase_price" type="number" min="0" step="0.01" value="${p("purchase_price", 0)}"></label></div><label>Sale price (before GST)<input name="sale_price" required type="number" min="0" step="0.01" value="${p("sale_price")}"></label><div class="form-grid three"><label>CGST %<input name="cgst_rate" type="number" min="0" step="0.01" value="${p("cgst_rate", 2.5)}"></label><label>SGST %<input name="sgst_rate" type="number" min="0" step="0.01" value="${p("sgst_rate", 2.5)}"></label><label>IGST %<input name="igst_rate" type="number" min="0" step="0.01" value="${p("igst_rate", 5)}"></label></div></div><button class="primary wide">${editing ? "Save changes" : "Add product"}</button></form></section>
     <section class="panel transfer-form"><div class="panel-title"><div><h2>Transfer stock</h2><p>Move quantity between GST and Non-GST stock</p></div></div><form id="transfer-form"><div class="form-grid one"><label>Product<select name="product_id" required><option value="">Select product</option>${state.products.map(product => `<option value="${product.id}">${escape(product.name)} · GST ${number(product.stock_gst)} / Non-GST ${number(product.stock_quick)} ${escape(product.unit)}</option>`).join("")}</select></label><div class="form-grid two"><label>Direction<select name="direction"><option value="gst_to_quick">GST → Non-GST</option><option value="quick_to_gst">Non-GST → GST</option></select></label><label>Quantity<input name="quantity" type="number" min="0.01" step="0.01" required></label></div></div><button class="secondary wide">Transfer</button></form></section></div>`;
 }
 
@@ -1312,11 +1314,11 @@ function reportsPage(): string {
   const sales = (report.sales || {}) as RecordData, purchases = (report.purchases || {}) as RecordData, payments = (report.payments || {}) as RecordData, receivable = (report.receivable || {}) as RecordData;
   const byType = asRows(report.by_type);
   const typeRow = (type: string, label: string) => { const found = byType.find(row => row.bill_type === type); return `<span><b>${label}</b> ${rupees(found?.total ?? 0)} · ${plural(found?.invoices ?? 0, "bill")}</span>`; };
-  const typeStrip = state.mode === "all" ? `<section class="panel type-strip">${typeRow("gst", "With GST")}${typeRow("quick", "Without GST")}</section>` : "";
+  const typeStrip = state.mode === "all" ? `<section class="panel type-strip">${typeRow("gst", "Sales")}${typeRow("quick", "Q.Sales")}</section>` : "";
   return `${filter}${typeStrip}
     <div class="stats-grid report-stats">${state.mode === "quick" ? stat("Sales", rupees(sales.total), `${n(sales.invoices)} quick bills · no GST`, "teal") : stat("Taxable sales", rupees(sales.taxable), `${n(sales.invoices)} invoices · ${rupees(sales.total)} incl. GST`, "teal")}${state.mode === "quick" ? "" : stat("GST collected", rupees(sales.gst), "CGST + SGST + IGST", "blue")}${stat("Purchases", rupees(purchases.total), `${n(purchases.bills)} supplier bills`, "orange")}${stat("Receivable now", rupees(receivable.total), `Collected in period: ${rupees(payments.total)}`, "red")}</div>
     <div class="two-col"><section class="panel"><div class="panel-title"><div><h2>GST summary by HSN</h2><p>Item sales in the selected period</p></div></div>${gstRows.length ? `<div class="table-wrap"><table><thead><tr><th>HSN</th><th class="right">Taxable</th><th class="right">CGST</th><th class="right">SGST</th><th class="right">IGST</th></tr></thead><tbody>${gstRows.map(row => `<tr><td>${escape(row.hsn || "—")}</td><td class="right">${rupees(row.taxable_value)}</td><td class="right">${rupees(row.cgst)}</td><td class="right">${rupees(row.sgst)}</td><td class="right">${rupees(row.igst)}</td></tr>`).join("")}</tbody></table></div>` : empty(state.mode === "quick" ? "Without-GST bills carry no GST" : "No GST sales in this period")}</section>
-    <section class="panel"><div class="panel-title"><div><h2>Sales register</h2><p>${invoiceRows.length} invoice${invoiceRows.length === 1 ? "" : "s"} in the period</p></div></div>${invoiceRows.length ? `<div class="table-wrap short"><table><thead><tr><th>Invoice</th><th>Customer</th><th class="right">Total</th><th></th></tr></thead><tbody>${invoiceRows.map(row => `<tr><td><b>${escape(row.invoice_no)}</b>${quickTag(row)}<small>${escape(row.invoice_date)}</small></td><td>${escape(row.customer_name)}</td><td class="right">${rupees(row.grand_total)}</td><td class="right nowrap">${isQuick(row) ? "" : `<button class="text-button" data-print="a4" data-id="${row.id}">A4</button> · `}<button class="text-button" data-print="thermal" data-id="${row.id}">3"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No invoices in this period")}</section></div>`;
+    <section class="panel"><div class="panel-title"><div><h2>Sales register</h2><p>${invoiceRows.length} invoice${invoiceRows.length === 1 ? "" : "s"} in the period</p></div></div>${invoiceRows.length ? `<div class="table-wrap short"><table><thead><tr><th>Invoice</th><th>Customer</th><th class="right">Total</th><th></th></tr></thead><tbody>${invoiceRows.map(row => `<tr><td><b>${escape(row.invoice_no)}</b>${quickTag(row)}<small>${escape(row.invoice_date)}</small></td><td>${escape(row.customer_name)}</td><td class="right">${rupees(row.grand_total)}</td><td class="right nowrap">${isQuick(row) ? "" : `<button class="text-button" data-print="a4" data-id="${row.id}">A4</button> · `}<button class="text-button" data-print="thermal" data-id="${row.id}">${paperKey()}"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No invoices in this period")}</section></div>`;
 }
 
 async function exportSalesCsv(): Promise<void> {
@@ -1423,14 +1425,16 @@ function printerForm(settings: RecordData): string {
     const direct = usb.map(device => option(USB_PREFIX + device.id, device.name, current)).join("");
     return `<label>${label}<select name="${name}"><option value="">Show print dialog</option>${missing}${withUsb && usb.length ? `<optgroup label="Direct USB — ESC/POS, no driver">${direct}</optgroup>` : ""}${windows ? `<optgroup label="Windows printers">${windows}</optgroup>` : ""}</select></label>`;
   };
-  const columns = String(settings.usb_columns || "64");
+  const columns = String(settings.usb_columns || paper().defaultCols);
   const margin = String(settings.usb_margin ?? "3");
   const cut = String(settings.usb_cut || "1") === "1";
+  const dateFmt = String(settings.bill_date_format || "YYYY-MM-DD");
+  const dateOptions = [["YYYY-MM-DD", "2026-12-22"], ["DD-MM-YYYY", "22-12-2026"], ["DD/MM/YYYY", "22/12/2026"], ["DD.MM.YYYY", "22.12.2026"], ["DD-MM-YY", "22-12-26"], ["DD MMM YYYY", "22 Dec 2026"]].map(([v, l]) => option(v, `${l}  (${v})`, dateFmt)).join("");
   const usbSelected = String(settings.thermal_printer || "").startsWith(USB_PREFIX);
   const hint = !isTauri() ? "Direct USB printing works in the desktop app only."
     : usb.length ? ""
     : "No USB receipt printer found. Connect the TVS RP 4230 by USB, switch it on and reopen this page. On Windows, bind the WinUSB driver to it once with Zadig (zadig.akeo.ie).";
-  return `<form id="printer-form" class="form-grid one">${choice("thermal_printer", "4-inch bill printer", true)}${choice("a4_printer", "A4 invoice printer", false)}${hint ? `<p class="notice">${hint}</p>` : ""}<div class="form-grid three"><label>Left margin <small>(characters)</small><input name="usb_margin" type="number" min="0" max="20" value="${escape(margin)}"></label><label>Characters per line <small>(USB bill)</small><input name="usb_columns" type="number" min="32" max="100" value="${escape(columns)}"></label><label>Paper cut after bill<select name="usb_cut"><option value="1"${cut ? " selected" : ""}>Cut</option><option value="0"${cut ? "" : " selected"}>Don't cut</option></select></label></div><button class="primary">Save printers</button>${isTauri() && usb.length ? `<button type="button" class="secondary" id="usb-test"${usbSelected ? "" : " disabled"} title="Choose and save a USB printer first">Print test page</button>` : ""}</form>`;
+  return `<form id="printer-form" class="form-grid one"><label>Thermal paper size<select name="paper_width">${["2", "3", "4"].map(k => option(k, `${PAPERS[k].label} (${k === "2" ? "58" : k === "3" ? "80" : "112"} mm)`, paperKey())).join("")}</select></label>${choice("thermal_printer", `${paper().label} bill printer`, true)}${choice("a4_printer", "A4 invoice printer", false)}${hint ? `<p class="notice">${hint}</p>` : ""}<div class="form-grid three"><label>Left margin <small>(characters)</small><input name="usb_margin" type="number" min="0" max="20" value="${escape(margin)}"></label><label>Characters per line <small>(USB bill)</small><input name="usb_columns" type="number" min="20" max="100" value="${escape(columns)}"></label><label>Paper cut after bill<select name="usb_cut"><option value="1"${cut ? " selected" : ""}>Cut</option><option value="0"${cut ? "" : " selected"}>Don't cut</option></select></label></div><label>Date format on bill<select name="bill_date_format">${dateOptions}</select></label><button class="primary">Save printers</button>${isTauri() && usb.length ? `<button type="button" class="secondary" id="usb-test"${usbSelected ? "" : " disabled"} title="Choose and save a USB printer first">Print test page</button>` : ""}</form>`;
 }
 
 // ---------- actions ----------
@@ -1522,7 +1526,9 @@ async function handleSubmit(form: HTMLFormElement): Promise<void> {
         await loadPage();
       }, "Could not restore backup");
     case "printer-form": return busy(button, async () => {
-      state.settings = await post<RecordData>("/settings", formData(form));
+      const values = formData(form);
+      if (String(values.paper_width) !== paperKey()) values.usb_columns = String(PAPERS[String(values.paper_width)]?.defaultCols ?? 64); // new paper: reset characters per line
+      state.settings = await post<RecordData>("/settings", values);
       toast("Printers saved");
       draw();
     }, "Could not save printers");
@@ -1553,6 +1559,21 @@ app.addEventListener("click", event => {
   if (data.print) return void printById(n(data.id), data.print as "thermal" | "a4");
   if (state.page === "billing" && billingClick(target)) return;
   if (data.removePurchase) { state.purchaseLines.splice(n(data.removePurchase), 1); return draw(); }
+  if (data.deleteProduct) {
+    const id = n(data.deleteProduct);
+    const product = state.products.find(item => item.id === id);
+    if (!window.confirm(`Delete "${product?.name || "this product"}" from the catalogue? Past bills are not affected.`)) return;
+    void (async () => {
+      try {
+        await post(`/products/${id}/delete`, {});
+        if (state.editingProductId === id) state.editingProductId = 0;
+        await loadLookups();
+        toast("Product deleted");
+        draw();
+      } catch (error) { toast(error instanceof Error ? error.message : "Could not delete product"); }
+    })();
+    return;
+  }
   if (data.editProduct) { state.editingProductId = n(data.editProduct); draw(); return field<HTMLInputElement>("#product-form input[name=name]")?.focus(); }
   if (data.editCustomer) { state.editingCustomerId = n(data.editCustomer); draw(); return field<HTMLInputElement>("#customer-form input[name=name]")?.focus(); }
   if (data.range) { state.reportFrom = data.range === "today" ? today() : monthStart(); state.reportTo = today(); return void loadPage(); }
@@ -1615,6 +1636,7 @@ app.addEventListener("keydown", event => {
 document.addEventListener("keydown", event => {
   if (state.licenseBlocked) return;
   if (event.key === "F6") { event.preventDefault(); cycleMode(); return; }
+  if (event.key === "F7" && state.page === "billing") { event.preventDefault(); if (pos.modal === "calc") closeModal(); else openModal("calc"); return; }
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && ["1", "2", "3"].includes(event.key)) { event.preventDefault(); setMode(MODE_ORDER[Number(event.key) - 1]); return; }
   if (event.key === "F2") {
     event.preventDefault();
@@ -1631,6 +1653,22 @@ document.addEventListener("keydown", event => {
   }
   billingShortcut(event);
 });
+
+function formatBillDate(iso: unknown): string {
+  const raw = String(iso || "").trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
+  if (!m) return raw;
+  const [, y, mo, d] = m;
+  const mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(mo) - 1] || mo;
+  switch (String(state.settings?.bill_date_format || "YYYY-MM-DD")) {
+    case "DD-MM-YYYY": return `${d}-${mo}-${y}`;
+    case "DD/MM/YYYY": return `${d}/${mo}/${y}`;
+    case "DD.MM.YYYY": return `${d}.${mo}.${y}`;
+    case "DD-MM-YY": return `${d}-${mo}-${y.slice(2)}`;
+    case "DD MMM YYYY": return `${d} ${mon} ${y}`;
+    default: return raw;
+  }
+}
 
 function formatLongDate(iso: unknown): string {
   const raw = String(iso || "").trim();
@@ -1959,13 +1997,35 @@ function buildA4InvoiceHtml(invoice: Invoice): string {
   </body></html>`;
 }
 
+function buildEstimateHtml(invoice: Invoice): string {
+  const business = invoice.business || {};
+  const rows = estimateLines(invoice).map(line => `<tr><td><b>${escape(line.name)}</b></td><td class="r">${escape(line.weight)}</td><td class="r">${escape(line.qty)}</td><td class="r">${escape(line.rate)}</td><td class="r">${escape(line.amount)}</td></tr>`).join("");
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${escape(invoice.invoice_no)}</title><style>
+    @page { margin: 2mm; } * { box-sizing: border-box } body { margin: 0 auto; width: 100%; max-width: ${paper().mm}mm; color: #111; font: 13px "Courier New", monospace }
+    .c { text-align: center } .logo { max-width: 80%; max-height: 28mm } hr { border: 0; border-top: 1px dashed #111; margin: 6px 0 }
+    .row { display: flex; justify-content: space-between; gap: 6px } table { width: 100%; border-collapse: collapse } th, td { padding: 3px 2px; text-align: left; vertical-align: top } .r { text-align: right; white-space: nowrap }
+    .net { display: flex; justify-content: space-between; font-size: 18px; font-weight: bold; margin: 6px 0 }
+  </style></head><body>
+    <div class="c">${business.logo ? `<img class="logo" src="${escape(business.logo)}" alt="">` : ""}
+    <div><b style="font-size:18px">${escape(business.business_name || "Rajamani Rice Mill")}</b></div>${business.tagline ? `<div>${escape(business.tagline)}</div>` : ""}
+    <div>${escape(business.address || "")}</div>${business.phone ? `<div>Ph: ${escape(business.phone)}</div>` : ""}<b>ESTIMATE</b></div><hr>
+    <div class="row"><span>No : ${escape(invoice.invoice_no)}</span><span>Date : ${escape(formatBillDate(invoice.invoice_date))}</span></div>
+    <div>Party : ${escape(invoice.customer_name)}</div><hr>
+    <table><thead><tr><th>Item</th><th class="r">Weight</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr></thead><tbody>${rows}</tbody></table><hr>
+    <div class="net"><span>Net Amt.</span><span>${money(invoice.grand_total)}</span></div>
+    ${n(invoice.paid_amount) && n(invoice.balance_amount) ? `<div class="row"><span>Paid (${escape(invoice.payment_mode)})</span><span>${money(invoice.paid_amount)}</span></div><div class="row"><b>Balance due</b><b>${money(invoice.balance_amount)}</b></div>` : ""}
+    <hr><div>Items : ${invoice.items.length}</div>${estimateSummary(invoice).map(text => `<div>${escape(text)}</div>`).join("")}<hr><div>${escape(billTime(invoice))}</div>
+  </body></html>`;
+}
+
 function buildThermalInvoiceHtml(invoice: Invoice): string {
+  if (isQuick(invoice)) return buildEstimateHtml(invoice);
   const business = invoice.business || {};
   const thermalRows = invoice.items.map(item => `<tr><td>${escape(item.product_name)}${n(item.discount_percent) > 0 ? `<br><small>Discount ${number(item.discount_percent)}%</small>` : ""}</td><td class="right">${number(item.quantity)}</td><td class="right">${rupees(item.unit_price)}</td><td class="right">${rupees(item.line_total)}</td></tr>`).join("");
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escape(invoice.invoice_no)}</title><style>
-    @page { margin: 2mm; } * { box-sizing:border-box } body { font-family: Arial, sans-serif; color:#111; margin:0 auto; font-size:13px; width:100%; max-width:100mm } h1,h2,p { margin:0 } .center{text-align:center}.head{border-bottom:1px solid #111;padding-bottom:8px;margin-bottom:8px}.name{font-size:19px;font-weight:700}.meta{display:flex;justify-content:space-between;gap:8px;margin:9px 0}.box{border:1px solid #111;padding:6px;flex:1}.box p{line-height:1.45}table{width:100%;border-collapse:collapse;margin:8px 0}th,td{padding:5px 3px;vertical-align:top;text-align:left;border-bottom:1px dashed #777}th{text-transform:uppercase;font-size:11px}th.right,td.right{text-align:right}td.right{white-space:nowrap}.total{margin-left:auto;width:100%;border-top:1px solid #111;padding-top:5px}.total div{display:flex;justify-content:space-between;padding:2px 0}.grand{font-size:18px;font-weight:bold;border-top:1px solid #111;margin-top:4px;padding-top:5px}.foot{margin-top:14px;text-align:center;font-size:11px}small{color:#333}.logo{display:block;margin:0 auto 6px;max-width:60%;max-height:90px}</style></head><body>
+    @page { margin: 2mm; } * { box-sizing:border-box } body { font-family: Arial, sans-serif; color:#111; margin:0 auto; font-size:13px; width:100%; max-width:${paper().mm}mm } h1,h2,p { margin:0 } .center{text-align:center}.head{border-bottom:1px solid #111;padding-bottom:8px;margin-bottom:8px}.name{font-size:19px;font-weight:700}.meta{display:flex;justify-content:space-between;gap:8px;margin:9px 0}.box{border:1px solid #111;padding:6px;flex:1}.box p{line-height:1.45}table{width:100%;border-collapse:collapse;margin:8px 0}th,td{padding:5px 3px;vertical-align:top;text-align:left;border-bottom:1px dashed #777}th{text-transform:uppercase;font-size:11px}th.right,td.right{text-align:right}td.right{white-space:nowrap}.total{margin-left:auto;width:100%;border-top:1px solid #111;padding-top:5px}.total div{display:flex;justify-content:space-between;padding:2px 0}.grand{font-size:18px;font-weight:bold;border-top:1px solid #111;margin-top:4px;padding-top:5px}.foot{margin-top:14px;text-align:center;font-size:11px}small{color:#333}.logo{display:block;margin:0 auto 6px;max-width:60%;max-height:90px}</style></head><body>
     <div class="head center">${business.logo ? `<img class="logo" src="${escape(business.logo)}" alt="">` : ""}<div class="name">${escape(business.business_name || "Rajamani Rice Mill")}</div><p>${escape(business.address || "")} ${business.phone ? `· ${escape(business.phone)}` : ""}</p>${business.gstin && !isQuick(invoice) ? `<p>GSTIN: ${escape(business.gstin)} · State: ${escape(business.state || "")}</p>` : ""}<h2>${isQuick(invoice) ? "ESTIMATE" : "GST BILL"}</h2></div>
-    <div class="meta"><div class="box"><b>${isQuick(invoice) ? "Estimate no." : "Invoice"}</b><p>${escape(invoice.invoice_no)}<br>${escape(invoice.invoice_date)}</p></div><div class="box"><b>Bill to</b><p>${escape(invoice.customer_name)}${invoice.customer_phone ? `<br>${escape(invoice.customer_phone)}` : ""}${invoice.customer_gstin ? `<br>GSTIN: ${escape(invoice.customer_gstin)}` : ""}${invoice.customer_address ? `<br>${escape(invoice.customer_address)}` : ""}</p></div></div>
+    <div class="meta"><div class="box"><b>${isQuick(invoice) ? "Estimate no." : "Invoice"}</b><p>${escape(invoice.invoice_no)}<br>${escape(formatBillDate(invoice.invoice_date))}</p></div><div class="box"><b>Bill to</b><p>${escape(invoice.customer_name)}${invoice.customer_phone ? `<br>${escape(invoice.customer_phone)}` : ""}${invoice.customer_gstin ? `<br>GSTIN: ${escape(invoice.customer_gstin)}` : ""}${invoice.customer_address ? `<br>${escape(invoice.customer_address)}` : ""}</p></div></div>
     <table><thead><tr><th>Item</th><th class="right">Qty</th><th class="right">Rate</th><th class="right">Amount</th></tr></thead><tbody>${thermalRows}</tbody></table>
     <div class="total"><div><span>${isQuick(invoice) ? "Sub total" : "Taxable value"}</span><span>${rupees(invoice.subtotal)}</span></div>${n(invoice.cgst_total) ? `<div><span>CGST</span><span>${rupees(invoice.cgst_total)}</span></div>` : ""}${n(invoice.sgst_total) ? `<div><span>SGST</span><span>${rupees(invoice.sgst_total)}</span></div>` : ""}${n(invoice.igst_total) ? `<div><span>IGST</span><span>${rupees(invoice.igst_total)}</span></div>` : ""}${n(invoice.discount_total) ? `<div><span>Discount</span><span>-${rupees(invoice.discount_total)}</span></div>` : ""}<div><span>Round off</span><span>${rupees(invoice.round_off)}</span></div><div class="grand"><span>Grand total</span><span>${rupees(invoice.grand_total)}</span></div>${n(invoice.paid_amount) ? `<div><span>Paid (${escape(invoice.payment_mode)})</span><span>${rupees(invoice.paid_amount)}</span></div>` : ""}${n(invoice.balance_amount) ? `<div><span>Balance due</span><span>${rupees(invoice.balance_amount)}</span></div>` : ""}</div>
     <p class="foot">${isQuick(invoice) ? "Thank you · This is an estimate, not a tax invoice" : "Thank you for your business · Computer generated invoice"}</p></body></html>`;
@@ -2025,13 +2085,16 @@ function trimWhite(source: HTMLImageElement | HTMLCanvasElement): HTMLCanvasElem
 
 /** ESC/POS raster bytes (GS v 0) for the stored logo, sent in bands so small printer buffers cope. */
 async function logoRaster(dataUrl: string): Promise<number[]> {
-  const image = trimWhite(await loadImage(dataUrl)); // also trims logos saved before trimming existed
+  const source = trimWhite(await loadImage(dataUrl)); // also trims logos saved before trimming existed
+  const maxDots = Math.max(1, escPosSettings().cols) * DOTS_PER_CHAR; // never wider than the paper
+  const scale = Math.min(1, maxDots / source.width);
+  const image = { width: Math.max(1, Math.floor(source.width * scale)), height: Math.max(1, Math.round(source.height * scale)) };
   const bytesPerRow = Math.ceil(image.width / 8), width = bytesPerRow * 8, height = image.height;
   const canvas = document.createElement("canvas");
   canvas.width = width; canvas.height = height;
   const context = canvas.getContext("2d")!;
   context.fillStyle = "#fff"; context.fillRect(0, 0, width, height);
-  context.drawImage(image, 0, 0);
+  context.drawImage(source, 0, 0, image.width, image.height);
   const pixels = context.getImageData(0, 0, width, height).data;
   const out: number[] = [];
   const BAND = 64;
@@ -2064,7 +2127,14 @@ async function uploadLogo(input: HTMLInputElement): Promise<void> {
 // ---------- direct USB printing (ESC/POS) ----------
 const USB_PREFIX = "usb:";
 const DOTS_PER_CHAR = 12;
-const PAPER_CHARS = 69; // the 4-inch head is 832 dots wide
+// Thermal paper sizes: print-head dots (12 per character), the default characters per line and the width used for the HTML bill.
+const PAPERS: Record<string, { label: string; chars: number; defaultCols: number; mm: number }> = {
+  "2": { label: "2-inch", chars: 32, defaultCols: 30, mm: 48 },   // 58 mm paper, 384 dots
+  "3": { label: "3-inch", chars: 48, defaultCols: 44, mm: 72 },   // 80 mm paper, 576 dots
+  "4": { label: "4-inch", chars: 69, defaultCols: 64, mm: 100 },  // 112 mm paper, 832 dots
+};
+const paperKey = () => (String(state.settings?.paper_width) in PAPERS ? String(state.settings?.paper_width) : "4");
+const paper = () => PAPERS[paperKey()];
 
 async function listUsbPrinters(): Promise<UsbPrinter[]> {
   if (!isTauri()) return [];
@@ -2121,14 +2191,91 @@ class EscPos {
 function escPosSettings(): { cols: number; margin: number; cut: boolean } {
   const saved = Math.round(n(state.settings?.usb_columns));
   const margin = Math.min(Math.max(Math.round(n(state.settings?.usb_margin ?? 3)), 0), 20);
-  const cols = saved >= 32 && saved <= 100 ? saved : 64;
-  return { cols: Math.min(cols, PAPER_CHARS - margin), margin, cut: String(state.settings?.usb_cut ?? "1") !== "0" };
+  const cols = saved >= 20 && saved <= 100 ? saved : paper().defaultCols;
+  return { cols: Math.max(10, Math.min(cols, paper().chars - margin)), margin, cut: String(state.settings?.usb_cut ?? "1") !== "0" };
 }
 
 const plain = (value: unknown) => number(value);
 const money = (value: unknown) => new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n(value));
 
+/** Estimate (Without-GST) bill lines: pack weight in kg, number of packs and the kg total per item. */
+function estimateLines(invoice: Invoice): { rate: string; name: string; weight: string; qty: string; amount: string; size: number; count: number }[] {
+  return invoice.items.map(item => {
+    const quantity = n(item.quantity);
+    const unit = String(item.unit || "").toLowerCase();
+    const product = state.products.find(candidate => candidate.id === n(item.product_id));
+    const match = /(\d+(?:\.\d+)?)\s*k/i.exec(String(item.product_name));
+    const size = unit === "kg" ? 0 : (product ? bagSize(product) : 0) || (match ? n(match[1]) : 0);
+    return {
+      rate: money(item.unit_price).replace(/\.00$/, ""),
+      name: String(item.product_name),
+      weight: unit === "kg" ? `${plain(quantity)}KG` : size ? `${plain(size)}KG` : "",
+      qty: unit === "kg" ? "1" : String(plain(quantity)),
+      amount: money(item.line_total),
+      size: unit === "kg" ? quantity : size,
+      count: unit === "kg" ? 1 : quantity,
+    };
+  });
+}
+
+/** Weight summary, e.g. "26 KG: 2.000" (packs of that size) and loose kg. */
+function estimateSummary(invoice: Invoice): string[] {
+  const groups = new Map<string, number>();
+  const lines = estimateLines(invoice);
+  invoice.items.forEach((item, index) => {
+    const line = lines[index];
+    const unit = String(item.unit || "").toLowerCase();
+    const key = unit === "kg" ? "KG (loose)" : line.size ? `${plain(line.size)} KG` : String(item.unit || "Qty").toUpperCase();
+    groups.set(key, (groups.get(key) || 0) + n(item.quantity));
+  });
+  return [...groups].map(([key, total]) => `${key}: ${total.toFixed(3)}`);
+}
+
+function billTime(invoice: Invoice): string {
+  const raw = String(invoice.created_at || "");
+  const date = raw ? new Date(raw.includes("T") || raw.includes("Z") ? raw : raw.replace(" ", "T")) : new Date();
+  return (Number.isNaN(date.getTime()) ? new Date() : date).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true }).toUpperCase();
+}
+
+async function buildEstimateEscPos(invoice: Invoice): Promise<Uint8Array> {
+  const { cols, margin, cut } = escPosSettings();
+  const p = new EscPos(cols, margin);
+  const business = invoice.business || {};
+  p.align("center");
+  if (business.logo) { try { p.bytesOut(await logoRaster(String(business.logo))).line(); } catch { /* print without the logo */ } }
+  p.bold(true).big(true).wrap(String(business.business_name || "Rajamani Rice Mill")).big(false).bold(false);
+  if (business.tagline) p.wrap(String(business.tagline));
+  if (business.address) p.wrap(String(business.address));
+  if (business.phone) p.line(`Ph: ${business.phone}`);
+  p.bold(true).line("ESTIMATE").bold(false).align("left").rule();
+  p.pair(`No : ${invoice.invoice_no}`, `Date : ${formatBillDate(invoice.invoice_date)}`);
+  p.wrap(`Party : ${invoice.customer_name}`);
+  p.rule();
+  const lines = estimateLines(invoice);
+  const wide = cols >= 44;
+  const rateW = 8, weightW = 7, qtyW = 4, amountW = 9;
+  const itemW = cols - rateW - weightW - qtyW - amountW;
+  const row = (rate: string, name: string, weight: string, qty: string, amount: string) =>
+    name.slice(0, itemW - 1).padEnd(itemW) + weight.padStart(weightW) + qty.padStart(qtyW) + rate.padStart(rateW) + amount.padStart(amountW);
+  if (wide) p.bold(true).line(row("Rate", "Item", "Weight", "Qty", "Amount")).bold(false);
+  else p.bold(true).line("Item").pair("Rate x Qty", "Amount").bold(false);
+  p.rule();
+  for (const line of lines) {
+    if (wide) { p.bold(true).line(row(line.rate, line.name, line.weight, line.qty, line.amount)).bold(false); if (line.name.length >= itemW) p.line(`  ${line.name}`); }
+    else { p.bold(true).wrap(`${line.name}${line.weight ? ` ${line.weight}` : ""}`).bold(false); p.pair(`${line.rate} x ${line.qty}`, line.amount); }
+  }
+  p.rule();
+  p.bold(true).big(true).pair("Net Amt.", money(invoice.grand_total), Math.floor(cols / 2)).big(false).bold(false);
+  if (n(invoice.paid_amount) && n(invoice.balance_amount)) { p.pair(`Paid (${invoice.payment_mode})`, money(invoice.paid_amount)); p.bold(true).pair("Balance due", money(invoice.balance_amount)).bold(false); }
+  p.rule().line(`Items : ${invoice.items.length}`);
+  for (const text of estimateSummary(invoice)) p.line(text);
+  p.rule().line(billTime(invoice)).feed(cut ? 0 : 4);
+  if (cut) p.cut();
+  return p.done();
+}
+
 async function buildEscPosInvoice(invoice: Invoice): Promise<Uint8Array> {
+  if (isQuick(invoice)) return buildEstimateEscPos(invoice);
   const { cols, margin, cut } = escPosSettings();
   const p = new EscPos(cols, margin);
   const business = invoice.business || {};
@@ -2139,7 +2286,7 @@ async function buildEscPosInvoice(invoice: Invoice): Promise<Uint8Array> {
   if (business.phone) p.line(`Ph: ${business.phone}`);
   if (business.gstin && !isQuick(invoice)) p.line(`GSTIN: ${business.gstin}`);
   p.bold(true).line(isQuick(invoice) ? "ESTIMATE" : "GST BILL").bold(false).align("left").rule("=");
-  p.pair(`${isQuick(invoice) ? "Est" : "Bill"}: ${invoice.invoice_no}`, String(invoice.invoice_date));
+  p.pair(`${isQuick(invoice) ? "Est" : "Bill"}: ${invoice.invoice_no}`, formatBillDate(invoice.invoice_date));
   p.line(`To: ${invoice.customer_name}`);
   if (invoice.customer_phone) p.line(`Ph: ${invoice.customer_phone}`);
   if (invoice.customer_gstin) p.line(`GSTIN: ${invoice.customer_gstin}`);
@@ -2216,6 +2363,163 @@ function printInFrame(html: string): void {
   frame.srcdoc = html;
   document.body.appendChild(frame);
 }
+
+// ---------- calculator + thermal slip (seasonal / one-off items, no stock) ----------
+type CalcRow = { desc: string; qty: string; rate: string };
+const calc = { rows: [{ desc: "", qty: "1", rate: "" }] as CalcRow[], received: "" };
+const calcAmount = (row: CalcRow) => round2(n(row.qty) * n(row.rate));
+const calcTotal = () => round2(calc.rows.reduce((sum, row) => sum + calcAmount(row), 0));
+/** Positive: still to collect. Negative: change to give back. */
+const calcRemaining = () => round2(calcTotal() - n(calc.received));
+function calcRemainingHtml(): string {
+  const left = calcRemaining();
+  if (!calc.received.trim()) return `<span>Remaining</span><strong>₹${calcMoney(calcTotal())}</strong>`;
+  return left < 0 ? `<span>Change to give</span><strong class="ok">₹${calcMoney(-left)}</strong>` : `<span>Remaining</span><strong class="${left > 0 ? "due" : "ok"}">₹${calcMoney(left)}</strong>`;
+}
+const calcMoney = (value: number) => new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
+
+function calcRowsHtml(): string {
+  return calc.rows.map((row, i) => `<div class="calc-row">
+    <input data-calc="desc" data-i="${i}" value="${escape(row.desc)}" placeholder="Item ${i + 1} (optional)" autocomplete="off">
+    <input data-calc="qty" data-i="${i}" value="${escape(row.qty)}" type="number" min="0" step="any" inputmode="decimal" placeholder="Qty">
+    <input data-calc="rate" data-i="${i}" value="${escape(row.rate)}" type="number" min="0" step="any" inputmode="decimal" placeholder="Rate">
+    <output class="calc-amt" data-calc-amt="${i}">${calcMoney(calcAmount(row))}</output>
+    <button class="icon-button" data-calc-act="remove" data-i="${i}" aria-label="Remove row" tabindex="-1">×</button>
+  </div>`).join("");
+}
+function calcBodyHtml(): string {
+  return `<div class="calc"><div class="calc-row calc-head"><span>Item</span><span>Qty</span><span>Rate</span><span class="r">Amount</span><span></span></div>
+    <div id="calc-rows">${calcRowsHtml()}</div>
+    <div class="calc-total"><span>Total</span><strong id="calc-total">₹${calcMoney(calcTotal())}</strong></div>
+    <div class="calc-pay"><label>Cash received<input data-calc-recv="1" value="${escape(calc.received)}" type="number" min="0" step="any" inputmode="decimal" placeholder="0.00"></label><div class="calc-remain" id="calc-remain">${calcRemainingHtml()}</div></div></div>`;
+}
+function calcRedrawRows(focusIndex?: number, focusField = "desc"): void {
+  const holder = document.querySelector<HTMLElement>("#calc-rows");
+  if (!holder) return;
+  holder.innerHTML = calcRowsHtml();
+  const total = document.querySelector("#calc-total"); if (total) total.textContent = `₹${calcMoney(calcTotal())}`;
+  const remain = document.querySelector("#calc-remain"); if (remain) remain.innerHTML = calcRemainingHtml();
+  const recv = document.querySelector<HTMLInputElement>("[data-calc-recv]"); if (recv) recv.value = calc.received;
+  if (focusIndex !== undefined) holder.querySelector<HTMLInputElement>(`[data-calc="${focusField}"][data-i="${focusIndex}"]`)?.focus();
+}
+
+function calcSlipRows(): { name: string; qty: string; rate: string; amount: string }[] {
+  return calc.rows.map((row, i) => ({ row, i })).filter(({ row }) => calcAmount(row) !== 0 || row.desc.trim()).map(({ row, i }) => ({
+    name: row.desc.trim() || `Item ${i + 1}`,
+    qty: String(plain(n(row.qty))),
+    rate: calcMoney(n(row.rate)).replace(/\.00$/, ""),
+    amount: calcMoney(calcAmount(row)),
+  }));
+}
+const slipStamp = () => ({ date: formatBillDate(today()), time: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true }).toUpperCase() });
+
+async function buildCalcEscPos(): Promise<Uint8Array> {
+  const { cols, margin, cut } = escPosSettings();
+  const p = new EscPos(cols, margin);
+  const settings = state.settings || {};
+  p.align("center");
+  if (settings.logo) { try { p.bytesOut(await logoRaster(String(settings.logo))).line(); } catch { /* print without the logo */ } }
+  p.bold(true).big(true).wrap(String(settings.business_name || "Rajamani Rice Mill")).big(false).bold(false);
+  if (settings.tagline) p.wrap(String(settings.tagline));
+  if (settings.address) p.wrap(String(settings.address));
+  if (settings.phone) p.line(`Ph: ${settings.phone}`);
+  p.align("left").rule();
+  const stamp = slipStamp();
+  p.pair(`Date : ${stamp.date}`, stamp.time);
+  p.rule();
+  const wide = cols >= 44;
+  const qtyW = 6, rateW = 8, amountW = 10, itemW = cols - qtyW - rateW - amountW;
+  const row = (name: string, qty: string, rate: string, amount: string) => name.slice(0, itemW - 1).padEnd(itemW) + qty.padStart(qtyW) + rate.padStart(rateW) + amount.padStart(amountW);
+  if (wide) p.bold(true).line(row("Item", "Qty", "Rate", "Amount")).bold(false); else p.bold(true).line("Item").pair("Qty x Rate", "Amount").bold(false);
+  p.rule();
+  const lines = calcSlipRows();
+  for (const line of lines) {
+    if (wide) { p.line(row(line.name, line.qty, line.rate, line.amount)); if (line.name.length >= itemW) p.line(`  ${line.name}`); }
+    else { p.bold(true).wrap(line.name).bold(false); p.pair(`${line.qty} x ${line.rate}`, line.amount); }
+  }
+  p.rule().bold(true).big(true).pair("Total", calcMoney(calcTotal()), Math.floor(cols / 2)).big(false).bold(false);
+  if (calc.received.trim()) {
+    const left = calcRemaining();
+    p.pair("Cash received", calcMoney(n(calc.received)));
+    p.bold(true).pair(left < 0 ? "Change" : "Remaining", calcMoney(Math.abs(left))).bold(false);
+  }
+  p.rule().align("center").line(`Items : ${lines.length}`).line("Thank you").feed(cut ? 0 : 4);
+  if (cut) p.cut();
+  return p.done();
+}
+
+function buildCalcHtml(): string {
+  const settings = state.settings || {};
+  const stamp = slipStamp();
+  const rows = calcSlipRows().map(line => `<tr><td><b>${escape(line.name)}</b></td><td class="r">${escape(line.qty)}</td><td class="r">${escape(line.rate)}</td><td class="r">${escape(line.amount)}</td></tr>`).join("");
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Slip</title><style>
+    @page { margin: 2mm; } * { box-sizing: border-box } body { margin: 0 auto; width: 100%; max-width: ${paper().mm}mm; color: #111; font: 13px "Courier New", monospace }
+    .c { text-align: center } .logo { max-width: 80%; max-height: 28mm } hr { border: 0; border-top: 1px dashed #111; margin: 6px 0 }
+    .row { display: flex; justify-content: space-between; gap: 6px } table { width: 100%; border-collapse: collapse } th, td { padding: 3px 2px; text-align: left; vertical-align: top } .r { text-align: right; white-space: nowrap }
+    .net { display: flex; justify-content: space-between; font-size: 18px; font-weight: bold; margin: 6px 0 }
+  </style></head><body>
+    <div class="c">${settings.logo ? `<img class="logo" src="${escape(settings.logo)}" alt="">` : ""}
+    <div><b style="font-size:18px">${escape(settings.business_name || "Rajamani Rice Mill")}</b></div>${settings.tagline ? `<div>${escape(settings.tagline)}</div>` : ""}
+    <div>${escape(settings.address || "")}</div>${settings.phone ? `<div>Ph: ${escape(settings.phone)}</div>` : ""}</div><hr>
+    <div class="row"><span>Date : ${escape(stamp.date)}</span><span>${escape(stamp.time)}</span></div><hr>
+    <table><thead><tr><th>Item</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr></thead><tbody>${rows}</tbody></table><hr>
+    <div class="net"><span>Total</span><span>${calcMoney(calcTotal())}</span></div>${calc.received.trim() ? `<div class="row"><span>Cash received</span><span>${calcMoney(n(calc.received))}</span></div><div class="row"><b>${calcRemaining() < 0 ? "Change" : "Remaining"}</b><b>${calcMoney(Math.abs(calcRemaining()))}</b></div>` : ""}<hr><div class="c">Items : ${calcSlipRows().length}<br>Thank you</div>
+  </body></html>`;
+}
+
+async function printCalcSlip(): Promise<void> {
+  if (!calcSlipRows().length || calcTotal() === 0) return toast("Enter a rate and quantity first", "error");
+  const printer = String(state.settings?.thermal_printer || "");
+  const finished = () => calcAction("clear", 0); // ready for the next customer
+  if (isTauri() && printer.startsWith(USB_PREFIX)) {
+    try { await invoke("usb_print", { printer: printer.slice(USB_PREFIX.length), data: Array.from(await buildCalcEscPos()) }); toast("Slip sent to the USB printer"); finished(); }
+    catch (error) { toast(typeof error === "string" ? error : errorText(error, "USB printing failed"), "error"); }
+    return;
+  }
+  const html = buildCalcHtml();
+  if (!isTauri() || !printer) { printInFrame(html); finished(); return; }
+  try { await invoke("print_html", { html, printer }); toast(`Slip sent to ${printer}`); finished(); }
+  catch (error) { toast(typeof error === "string" ? error : errorText(error, "Printing failed"), "error"); }
+}
+
+function calcAction(action: string, index: number): void {
+  if (action === "add") { calc.rows.push({ desc: "", qty: "1", rate: "" }); calcRedrawRows(calc.rows.length - 1); }
+  else if (action === "remove") { calc.rows.splice(index, 1); if (!calc.rows.length) calc.rows.push({ desc: "", qty: "1", rate: "" }); calcRedrawRows(); }
+  else if (action === "clear") { calc.rows = [{ desc: "", qty: "1", rate: "" }]; calc.received = ""; calcRedrawRows(0); }
+  else if (action === "print") void printCalcSlip();
+}
+
+document.addEventListener("click", event => {
+  const target = event.target as HTMLElement;
+  if (target.closest("[data-open-calc]")) { openModal("calc"); return; }
+  const button = target.closest<HTMLElement>("[data-calc-act]");
+  if (button) calcAction(button.dataset.calcAct || "", n(button.dataset.i));
+});
+document.addEventListener("input", event => {
+  const input = event.target as HTMLInputElement;
+  if (input.dataset?.calcRecv) { calc.received = input.value; const remain = document.querySelector("#calc-remain"); if (remain) remain.innerHTML = calcRemainingHtml(); return; }
+  const key = input.dataset?.calc as keyof CalcRow | undefined;
+  if (!key) return;
+  const i = n(input.dataset.i);
+  if (!calc.rows[i]) return;
+  calc.rows[i][key] = input.value;
+  const amount = document.querySelector(`[data-calc-amt="${i}"]`); if (amount) amount.textContent = calcMoney(calcAmount(calc.rows[i]));
+  const total = document.querySelector("#calc-total"); if (total) total.textContent = `₹${calcMoney(calcTotal())}`;
+  const remain = document.querySelector("#calc-remain"); if (remain) remain.innerHTML = calcRemainingHtml();
+});
+document.addEventListener("keydown", event => {
+  const input = event.target as HTMLInputElement;
+  const key = input.dataset?.calc;
+  if (input.dataset?.calcRecv && event.key === "Enter") { event.preventDefault(); void printCalcSlip(); return; }
+  if (!key || event.key !== "Enter") return;
+  event.preventDefault();
+  if (event.ctrlKey || event.metaKey) { void printCalcSlip(); return; }
+  const i = n(input.dataset.i);
+  if (key === "desc") return void document.querySelector<HTMLInputElement>(`[data-calc="qty"][data-i="${i}"]`)?.select();
+  if (key === "qty") return void document.querySelector<HTMLInputElement>(`[data-calc="rate"][data-i="${i}"]`)?.focus();
+  if (i === calc.rows.length - 1) { if (calcAmount(calc.rows[i]) !== 0) calcAction("add", i); else document.querySelector<HTMLInputElement>("[data-calc-recv]")?.focus(); }
+  else document.querySelector<HTMLInputElement>(`[data-calc="desc"][data-i="${i + 1}"]`)?.focus();
+});
 
 window.setInterval(() => { const clock = document.querySelector("#pos-clock"); if (clock) clock.textContent = clockFormat.format(new Date()); }, 15000);
 

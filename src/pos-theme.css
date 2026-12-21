@@ -105,3 +105,41 @@
 .pos-shell .cart-actions .secondary { border-color: var(--pos-line); }
 .pos-shell .cart-actions .primary.big { box-shadow: 0 8px 22px rgba(211, 47, 47, .28); }
 .pos-shell .cart-actions .primary.big:disabled { box-shadow: none; }
+
+/* product list (one row per product instead of a grid) */
+.pos-shell .pos-grid { display: flex; flex-direction: column; gap: 8px; padding: 12px 4px 16px 0; }
+.pos-shell .pos-grid > .empty { width: 100%; }
+.pos-shell .pcard.simple { display: grid; grid-template-columns: 54px minmax(0, 1fr) auto auto; grid-template-areas: "size name rate stock"; align-items: center; column-gap: 16px; row-gap: 0; min-height: 0; padding: 8px 14px; }
+.pos-shell .pcard.simple .size-badge { width: 54px; height: 46px; }
+.pos-shell .pcard.simple .pcard-name { grid-area: name; align-self: center; min-height: 0; font-size: 15px; -webkit-line-clamp: 1; }
+.pos-shell .pcard.simple .pcard-rate { grid-area: rate; align-self: center; flex-direction: row; align-items: baseline; gap: 6px; text-align: right; white-space: nowrap; }
+.pos-shell .pcard.simple .pcard-stock { grid-area: stock; min-width: 90px; padding: 0; border: 0; text-align: right; justify-content: flex-end; white-space: nowrap; }
+.pos-shell .pcard.simple .pcard-badge { top: 4px; bottom: auto; right: auto; left: 84px; }
+
+/* stock table row actions */
+#stock-table td.right { white-space: nowrap; }
+#stock-table .text-button { min-height: 30px; padding: 0 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font-size: 13px; }
+#stock-table .text-button + .text-button { margin-left: 8px; }
+#stock-table .text-button:hover { text-decoration: none; background: #f6f6f6; }
+#stock-table .text-button[data-edit-product] { color: var(--ink); }
+#stock-table .text-button[data-delete-product] { color: var(--red); border-color: #f0c9c5; }
+#stock-table .text-button[data-delete-product]:hover { background: #fdeeed; }
+
+/* calculator modal */
+.pos-shell .top-button.calc-open { color: var(--pos-ink); border-color: var(--pos-line); background: #fff; }
+.pos-shell .top-button.calc-open:hover { border-color: var(--pos-tint-line); background: var(--pos-tint); }
+.calc-row { display: grid; grid-template-columns: minmax(0, 1fr) 84px 100px 110px 32px; gap: 8px; align-items: center; margin-bottom: 8px; }
+.calc-row input { min-width: 0; height: 40px; }
+.calc-head { margin-bottom: 4px; color: var(--muted); font-size: 12px; font-weight: 700; text-transform: uppercase; }
+.calc-head .r, .calc-amt { text-align: right; }
+.calc-amt { font-weight: 700; font-variant-numeric: tabular-nums; }
+.calc-total { display: flex; justify-content: space-between; align-items: baseline; margin-top: 12px; padding: 12px 14px; border-radius: 8px; background: var(--pos-tint); }
+.calc-total strong { font-size: 28px; font-variant-numeric: tabular-nums; }
+.calc-hint { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+.calc-pay { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; margin-top: 12px; }
+.calc-pay label { display: grid; gap: 4px; font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; }
+.calc-pay input { height: 44px; font-size: 18px; }
+.calc-remain { display: flex; justify-content: space-between; align-items: baseline; padding: 8px 14px; border: 1px solid var(--pos-line); border-radius: 8px; }
+.calc-remain span { color: var(--muted); font-size: 12px; font-weight: 700; text-transform: uppercase; }
+.calc-remain strong { font-size: 22px; font-variant-numeric: tabular-nums; }
+.calc-remain .due { color: var(--red); } .calc-remain .ok { color: #0f766e; }

@@ -215,6 +215,8 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "usb_margin": "TEXT NOT NULL DEFAULT '3'",
         "logo": "TEXT NOT NULL DEFAULT ''",
         "usb_cut": "TEXT NOT NULL DEFAULT '1'",
+        "paper_width": "TEXT NOT NULL DEFAULT '4'",
+        "bill_date_format": "TEXT NOT NULL DEFAULT 'YYYY-MM-DD'",
     },
     "invoices": {
         "due_date": "TEXT NOT NULL DEFAULT ''",
@@ -318,7 +320,7 @@ def get_settings() -> dict[str, Any]:
 
 
 def save_settings(data: dict[str, Any]) -> dict[str, Any]:
-    allowed = ["business_name", "tagline", "address", "phone", "email", "website", "gstin", "state", "state_code", "fiscal_year", "invoice_prefix", "invoice_terms", "thermal_printer", "a4_printer", "usb_columns", "usb_margin", "usb_cut", "logo"]
+    allowed = ["business_name", "tagline", "address", "phone", "email", "website", "gstin", "state", "state_code", "fiscal_year", "invoice_prefix", "invoice_terms", "thermal_printer", "a4_printer", "usb_columns", "usb_margin", "usb_cut", "bill_date_format", "paper_width", "logo"]
     fields = {key: str(data[key]).strip() for key in allowed if key in data}
     if "business_name" in fields:
         require(fields["business_name"], "Business name")
@@ -333,11 +335,15 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
         if not fields["logo"].startswith("data:image/") or len(fields["logo"]) > 400_000:
             raise ValueError("The logo must be a small image")
     if "usb_columns" in fields:
-        if not fields["usb_columns"].isdigit() or not 32 <= int(fields["usb_columns"]) <= 100:
-            raise ValueError("Characters per line must be a number from 32 to 100")
+        if not fields["usb_columns"].isdigit() or not 20 <= int(fields["usb_columns"]) <= 100:
+            raise ValueError("Characters per line must be a number from 20 to 100")
     if "usb_margin" in fields:
         if not fields["usb_margin"].isdigit() or int(fields["usb_margin"]) > 20:
             raise ValueError("Left margin must be a number from 0 to 20")
+    if "paper_width" in fields and fields["paper_width"] not in ("2", "3", "4"):
+        fields["paper_width"] = "4"
+    if "bill_date_format" in fields and fields["bill_date_format"] not in ("YYYY-MM-DD", "DD-MM-YYYY", "DD/MM/YYYY", "DD.MM.YYYY", "DD-MM-YY", "DD MMM YYYY"):
+        fields["bill_date_format"] = "YYYY-MM-DD"
     if "usb_cut" in fields:
         fields["usb_cut"] = "1" if fields["usb_cut"] in ("1", "on", "true") else "0"
     if not fields:
@@ -475,6 +481,15 @@ def product_fields(data: dict[str, Any]) -> dict[str, Any]:
         "sgst_rate": non_negative(data.get("sgst_rate", 2.5), "SGST rate"),
         "igst_rate": non_negative(data.get("igst_rate", 5), "IGST rate"),
     }
+
+
+def delete_product(product_id: int) -> dict[str, Any]:
+    """Remove a product from the catalogue. Past bills keep their own copy of the item, so it is hidden, not erased."""
+    with db(write=True) as con:
+        if not con.execute("SELECT 1 FROM products WHERE id = ? AND active = 1", (product_id,)).fetchone():
+            raise ValueError("Product not found")
+        con.execute("UPDATE products SET active = 0, barcode = NULL, updated_at = ? WHERE id = ?", (now(), product_id))
+    return {"deleted": product_id}
 
 
 def insert_product(con: sqlite3.Connection, fields: dict[str, Any]) -> int:
@@ -1301,6 +1316,7 @@ class API(BaseHTTPRequestHandler):
             if not self.licensed(route): return
             if route == "/license": result = install_license(data)
             elif route == "/products": result = save_product(data)
+            elif route.startswith("/products/") and route.endswith("/delete"): result = delete_product(int(route.split("/")[2]))
             elif route.startswith("/products/"): result = save_product(data, int(route.rsplit("/", 1)[1]))
             elif route == "/customers": result = save_customer(data)
             elif route.startswith("/customers/"): result = save_customer(data, int(route.rsplit("/", 1)[1]))
