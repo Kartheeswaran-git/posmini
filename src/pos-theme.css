@@ -109,7 +109,7 @@
 /* product list (one row per product instead of a grid) */
 .pos-shell .pos-grid { display: flex; flex-direction: column; gap: 8px; padding: 12px 4px 16px 0; }
 .pos-shell .pos-grid > .empty { width: 100%; }
-.pos-shell .pcard.simple { display: grid; grid-template-columns: 54px minmax(0, 1fr) auto auto; grid-template-areas: "size name rate stock"; align-items: center; column-gap: 16px; row-gap: 0; min-height: 0; padding: 8px 14px; }
+.pos-shell .pcard.simple { display: grid; grid-template-columns: 54px minmax(0, 1fr) auto auto; grid-template-areas: "size name rate stock"; align-items: center; column-gap: 16px; row-gap: 0; flex: 0 0 auto; min-height: 62px; padding: 8px 14px; overflow: visible; }
 .pos-shell .pcard.simple .size-badge { width: 54px; height: 46px; }
 .pos-shell .pcard.simple .pcard-name { grid-area: name; align-self: center; min-height: 0; font-size: 15px; -webkit-line-clamp: 1; }
 .pos-shell .pcard.simple .pcard-rate { grid-area: rate; align-self: center; flex-direction: row; align-items: baseline; gap: 6px; text-align: right; white-space: nowrap; }
@@ -143,3 +143,45 @@
 .calc-remain span { color: var(--muted); font-size: 12px; font-weight: 700; text-transform: uppercase; }
 .calc-remain strong { font-size: 22px; font-variant-numeric: tabular-nums; }
 .calc-remain .due { color: var(--red); } .calc-remain .ok { color: #0f766e; }
+
+/* Add product / Add customer panels: fit the window, scroll inside when taller */
+.product-form, .customer-form { max-height: calc(100vh - 128px); overflow-y: auto; }
+.product-form .form-grid { gap: 10px; margin-bottom: 10px; }
+.product-form input, .product-form select { min-height: 38px; }
+@media (max-height: 800px) { .product-form, .customer-form { top: 92px; max-height: calc(100vh - 104px); } }
+
+/* license renewal form */
+.license-form { display: grid; gap: 10px; max-width: 320px; margin: 10px 0; text-align: left; }
+.license-form label { display: grid; gap: 4px; font-size: 12px; font-weight: 700; color: var(--muted); }
+
+/* ---- layout polish across pages ---- */
+/* forms: even spacing between fields, inputs line up when a label has a hint line */
+.form-grid.two > label, .form-grid.three > label { align-content: end; }
+#backup-form, #restore-form, .license-form { display: grid; gap: 14px; }
+#backup-form .primary, #restore-form .danger-button { margin-top: 4px; }
+.settings-form form > button.primary { margin-top: 6px; }
+.info-card h3 { margin: 16px 0 6px; }
+.info-card h3:first-child { margin-top: 0; }
+.info-card .secondary { margin-bottom: 10px; }
+.info-card hr + h3 { margin-top: 0; }
+
+/* two-column pages: give the table more room, keep the form readable */
+.two-col { grid-template-columns: minmax(0, 1.7fr) minmax(300px, .8fr); }
+.two-col.purchase-grid { grid-template-columns: minmax(0, 1.7fr) minmax(300px, .7fr); }
+.two-col.report-cols { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.report-cols .table-wrap td:first-child b, .report-cols .table-wrap td .nowrap { white-space: nowrap; }
+.report-cols .table-wrap td small { white-space: nowrap; }
+
+/* stock table: tighter cells so the Edit / Delete buttons are never cut off */
+#stock-table th, #stock-table td { padding-left: 8px; padding-right: 8px; }
+#stock-table { font-size: 13.5px; }
+#stock-table .text-button { min-height: 28px; padding: 0 9px; }
+#stock-table .text-button + .text-button { margin-left: 4px; }
+body .two-col:has(#stock-table) { grid-template-columns: minmax(0, 1.9fr) minmax(290px, .7fr); }
+
+/* bill totals: one clean column */
+.pos-shell .sum-simple { grid-template-columns: 1fr; row-gap: 0; }
+#stock-table th, #stock-table td { padding-left: 6px; padding-right: 6px; }
+#stock-table th:last-child, #stock-table td:last-child { padding-right: 2px; }
+.settings-form form > label:has(textarea), .form-grid > label:has(textarea) { margin-bottom: 4px; }
+.settings-form .form-grid + label, .settings-form label + .form-grid { margin-top: 10px; }

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import hmac
 import binascii
 import hashlib
 import json
@@ -672,9 +673,7 @@ def create_invoice(data: dict[str, Any]) -> dict[str, Any]:
         if paid > grand_total:
             raise ValueError("Paid amount cannot be greater than the invoice total")
         balance = money(grand_total - paid)
-        if balance > 0:
-            if not customer_id:
-                raise ValueError("A credit or part-paid bill needs a named customer saved to the directory")
+        if balance > 0 and customer_id:  # a balance without a saved customer is allowed; it just isn't tracked as a receivable
             account = one(con.execute("SELECT name, outstanding, credit_limit FROM customers WHERE id = ?", (customer_id,))) or {}
             limit = money(account.get("credit_limit"))
             if limit > 0 and money(account.get("outstanding")) + balance > limit:
@@ -885,6 +884,23 @@ def removable_drives() -> list[dict[str, str]]:
     return result
 
 
+def local_backup_dir() -> Path:
+    """Backups kept on this computer, outside the app's data folder so a reinstall does not remove them."""
+    return Path.home() / "Documents" / "RajamaniPOS Backups"
+
+
+def backup_targets() -> list[dict[str, str]]:
+    return [{"path": str(local_backup_dir()), "label": "This computer"}, *removable_drives()]
+
+
+def local_backups() -> list[dict[str, Any]]:
+    folder = local_backup_dir()
+    if not folder.is_dir():
+        return []
+    files = sorted(folder.glob("*.rmbk"), key=lambda item: item.stat().st_mtime, reverse=True)
+    return [{"path": str(item), "name": item.name, "size": item.stat().st_size} for item in files[:30]]
+
+
 def installed_printers() -> list[str]:
     """Names of printers installed on this computer (for the Settings page)."""
     if sys.platform == "win32":
@@ -907,10 +923,10 @@ def create_backup(data: dict[str, Any]) -> dict[str, Any]:
     if Fernet is None:
         raise ValueError("Backup encryption is unavailable. Run pip install -r backend/requirements.txt")
     password = require(data.get("password"), "Backup password")
-    drive = require(data.get("drive_path"), "USB drive")
-    approved = {item["path"] for item in removable_drives()}
-    if drive not in approved:
-        raise ValueError("Choose a detected removable USB drive")
+    drive = require(data.get("drive_path"), "Backup location")
+    if drive not in {item["path"] for item in backup_targets()}:
+        raise ValueError("Choose a backup location from the list")
+    Path(drive).mkdir(parents=True, exist_ok=True)
     stamp = india_now().strftime("%Y%m%d-%H%M%S")
     target = Path(drive) / f"RajamaniPOS-{stamp}.rmbk"
     salt = os.urandom(16)
@@ -990,7 +1006,13 @@ WZ0TcwizXCFZJZBKECokFuIgs7UJ4JMF3/0vjHqJExz6ZMuObsVm5R2lKw==
 """
 LICENSE_PATH = DATA_DIR / "license.lic"
 LICENSE_SEEN_PATH = DATA_DIR / "license.seen"  # latest GMT time the app ran; catches clock roll-back when offline
-OPEN_ROUTES = {"/health", "/license"}
+OPEN_ROUTES = {"/health", "/license", "/license/renew"}
+# Admin password that may set a new expiry date from Settings. Only a PBKDF2 hash lives here.
+# This is the first password. The admin changes it in Settings → Admin password (kept in the data folder).
+ADMIN_PASSWORD_HASH = "pbkdf2$f32410e28435c12aa48c42e91bf6f4d4$f5f9ff39b5de5910b302d10911266ef1bbfe7f02ec4ffe1653c6200b29d03e11"
+ADMIN_PASSWORD_PATH = DATA_DIR / "admin.pw"  # set by "Change admin password"; overrides the hash above
+LICENSE_EXT_PATH = DATA_DIR / "license.ext"  # local renewal: {"expires": "YYYY-MM-DD", "mac": ...}
+_renew_failures = 0
 _license: dict[str, Any] | None = None  # verified payload of the installed license
 
 # ---------- clock check (all license times are GMT/UTC) ----------
@@ -1162,7 +1184,7 @@ def license_state(payload: dict[str, Any]) -> dict[str, Any]:
     today = now_gmt.date()
     expires = date.fromisoformat(payload["expires"])
     if today > expires:
-        return {**info, "valid": False, "reason": f"The license expired on {payload['expires']} (GMT). Upload a renewed license file."}
+        return {**info, "valid": False, "reason": f"The license expired on {payload['expires']} (GMT). The admin can renew it in Settings with the admin password."}
     return {**info, "valid": True, "days_left": (expires - today).days}
 
 
@@ -1189,22 +1211,110 @@ def license_binding(payload: dict[str, Any]) -> str:
     return hashlib.sha256(f"{LICENSE_PRODUCT}|{payload.get('id', '')}|{machine_id()}".encode()).hexdigest()
 
 
+def current_admin_hash() -> str:
+    try:
+        text = ADMIN_PASSWORD_PATH.read_text(encoding="ascii").strip()
+        if text.count("$") == 2 and text.startswith("pbkdf2$"):
+            return text
+    except OSError:
+        pass
+    return ADMIN_PASSWORD_HASH
+
+
+def admin_password_ok(password: str) -> bool:
+    _, salt, expected = current_admin_hash().split("$")
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200_000).hex()
+    return hmac.compare_digest(actual, expected)
+
+
+def extension_mac(expires: str) -> str:
+    key = hashlib.sha256(f"{LICENSE_PRODUCT}|expiry|{machine_id()}".encode()).digest()  # independent of the password, so changing it keeps the renewal
+    return hmac.new(key, f"{LICENSE_PRODUCT}|{expires}".encode(), hashlib.sha256).hexdigest()
+
+
+def read_extension() -> Optional[date]:
+    """Expiry date set by the admin in Settings, or None. A file that was edited by hand or copied from another PC is ignored."""
+    try:
+        data = json.loads(LICENSE_EXT_PATH.read_text(encoding="ascii"))
+        if hmac.compare_digest(str(data["mac"]), extension_mac(str(data["expires"]))):
+            return date.fromisoformat(str(data["expires"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def change_admin_password(data: dict[str, Any]) -> dict[str, Any]:
+    global _renew_failures
+    if _renew_failures >= 3:
+        time.sleep(min(2 ** (_renew_failures - 2), 30))
+    if not admin_password_ok(str(data.get("current") or "")):
+        _renew_failures += 1
+        raise ValueError("Current admin password is wrong")
+    _renew_failures = 0
+    new = str(data.get("new") or "")
+    if len(new) < 6:
+        raise ValueError("The new password must be at least 6 characters")
+    salt = os.urandom(16)
+    ADMIN_PASSWORD_PATH.write_text(f"pbkdf2${salt.hex()}${hashlib.pbkdf2_hmac('sha256', new.encode(), salt, 200_000).hex()}", encoding="ascii")
+    return {"changed": True}
+
+
+def renew_license(data: dict[str, Any]) -> dict[str, Any]:
+    """Admin password + new expiry date. No license file is needed."""
+    global _renew_failures
+    if _renew_failures >= 3:
+        time.sleep(min(2 ** (_renew_failures - 2), 30))  # slow down guessing
+    if not admin_password_ok(str(data.get("password") or "")):
+        _renew_failures += 1
+        raise ValueError("Wrong admin password")
+    _renew_failures = 0
+    try:
+        expires = date.fromisoformat(str(data.get("expires") or ""))
+    except ValueError:
+        raise ValueError("Choose the new expiry date") from None
+    today_gmt = gmt_now()[0].date()
+    if expires <= today_gmt:
+        raise ValueError("The expiry date must be after today")
+    if expires > today_gmt + timedelta(days=3660):
+        raise ValueError("The expiry date is too far away")
+    LICENSE_EXT_PATH.write_text(json.dumps({"expires": expires.isoformat(), "mac": extension_mac(expires.isoformat())}), encoding="ascii")
+    status = license_status()
+    if not status["valid"]:
+        raise ValueError(status["reason"])
+    return status
+
+
 def license_status() -> dict[str, Any]:
     global _license
     if not LICENSE_REQUIRED:
-        return {"valid": True, "required": False}
-    if _license is None:
-        if not LICENSE_PATH.exists():
-            return {"valid": False, "reason": "No license installed. Upload the license file to activate the POS."}
+        extension = read_extension()
+        return {"valid": True, "required": False, "expires": extension.isoformat() if extension else "",
+                "days_left": (extension - gmt_now()[0].date()).days if extension else None}
+    problem = ""
+    if _license is None and LICENSE_PATH.exists():  # a license file from an earlier version still works
         lines = LICENSE_PATH.read_text(encoding="ascii", errors="replace").split()
         try:
             payload = verify_license(lines[0] if lines else "")
+            if len(lines) < 2 or lines[1] != license_binding(payload):
+                problem = "This license is locked to another computer."
+            else:
+                _license = payload
         except ValueError as error:
-            return {"valid": False, "reason": f"{error}. Upload a valid license file."}
-        if len(lines) < 2 or lines[1] != license_binding(payload):
-            return {"valid": False, "reason": "This license is locked to another computer. Upload a new license file."}
-        _license = payload
-    return license_state(_license)
+            problem = str(error)
+    payload = _license
+    extension = read_extension()
+    if payload is None:
+        if extension is None:
+            return {"valid": False, "reason": (problem + " " if problem else "") + "The POS is not activated. The admin can activate it with the admin password and an expiry date."}
+        try:
+            with db() as con:
+                name = (one(con.execute("SELECT business_name FROM settings WHERE id = 1")) or {}).get("business_name")
+        except sqlite3.Error:
+            name = ""
+        payload = {"customer": name or "Rajamani Rice Mill", "expires": extension.isoformat()}
+    elif extension and extension > date.fromisoformat(payload["expires"]):
+        payload = {**payload, "expires": extension.isoformat()}
+    return license_state(payload)
 
 
 def install_license(data: dict[str, Any]) -> dict[str, Any]:
@@ -1301,7 +1411,8 @@ class API(BaseHTTPRequestHandler):
             elif route == "/payments": result = list_payments((query.get("mode") or ["all"])[0])
             elif route == "/reports": result = reports(query)
             elif route == "/settings": result = get_settings()
-            elif route == "/backup/drives": result = removable_drives()
+            elif route == "/backup/drives": result = backup_targets()
+            elif route == "/backup/local": result = local_backups()
             elif route == "/printers": result = installed_printers()
             else: raise LookupError("Route not found")
             self.respond(result)
@@ -1314,7 +1425,9 @@ class API(BaseHTTPRequestHandler):
             data = payload_text(self)
             route = parsed.path
             if not self.licensed(route): return
-            if route == "/license": result = install_license(data)
+            if route == "/admin/password": result = change_admin_password(data)
+            elif route == "/license/renew": result = renew_license(data)
+            elif route == "/license": result = install_license(data)
             elif route == "/products": result = save_product(data)
             elif route.startswith("/products/") and route.endswith("/delete"): result = delete_product(int(route.split("/")[2]))
             elif route.startswith("/products/"): result = save_product(data, int(route.rsplit("/", 1)[1]))

@@ -1,6 +1,5 @@
 import "./styles.css";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 
 type RecordData = Record<string, unknown>;
 type Product = RecordData & { id: number; name: string; barcode: string; unit: string; bag_size?: number; stock_qty: number; sale_price: number; purchase_price: number; hsn: string; cgst_rate: number; sgst_rate: number; igst_rate: number; reorder_level: number };
@@ -81,12 +80,15 @@ const state = {
   report: undefined as RecordData | undefined,
   payments: undefined as RecordData[] | undefined,
   drives: undefined as RecordData[] | undefined,
+  localBackups: [] as RecordData[],
   settings: undefined as RecordData | undefined,
   printers: undefined as string[] | undefined,
   usbPrinters: undefined as UsbPrinter[] | undefined,
   mode: readMode(),
   purchases: undefined as RecordData[] | undefined,
   license: undefined as RecordData | undefined,
+  licenseOpen: false,
+  adminPwOpen: false,
   licenseBlocked: "Checking license…", // non-empty = show only the license screen
 };
 
@@ -98,7 +100,7 @@ const PAGES: Record<Page, { title: string; description: string; label: string }>
   customers: { title: "Customers", description: "Buyer details, GSTINs, credit limits and dues", label: "Customers" },
   payments: { title: "Payments", description: "Collections against customer receivables", label: "Payments" },
   reports: { title: "Reports", description: "Sales, GST and collection reports", label: "Reports" },
-  backup: { title: "Backup & Restore", description: "Encrypted USB backup of your POS data", label: "Backup" },
+  backup: { title: "Backup & Restore", description: "Encrypted backup of your POS data", label: "Backup" },
   settings: { title: "Settings", description: "Business profile and invoice numbering", label: "Settings" },
 };
 
@@ -228,7 +230,7 @@ async function loadPage(): Promise<void> {
     if (page === "payments") tasks.push(api<RecordData[]>(withMode("/payments")).then(data => { state.payments = data; }));
     if (page === "reports") tasks.push(api<RecordData>(`/reports?from=${encodeURIComponent(state.reportFrom)}&to=${encodeURIComponent(state.reportTo)}&mode=${state.mode}`).then(data => { state.report = data; }));
     if (page === "purchase" && state.mode === "all") tasks.push(api<RecordData[]>("/purchases?mode=all").then(data => { state.purchases = data; }));
-    if (page === "backup") tasks.push(api<RecordData[]>("/backup/drives").then(data => { state.drives = data; }));
+    if (page === "backup") { tasks.push(api<RecordData[]>("/backup/drives").then(data => { state.drives = data; })); tasks.push(api<RecordData[]>("/backup/local").then(data => { state.localBackups = data; }).catch(() => undefined)); }
     if (page === "settings") tasks.push(api<string[]>("/printers").then(data => { state.printers = data; }));
     if (page === "settings") tasks.push(listUsbPrinters().then(data => { state.usbPrinters = data; }));
     if (page === "settings") tasks.push(api<RecordData>("/license").then(data => { state.license = data; }));
@@ -599,8 +601,6 @@ function billIssues(totals = cartTotals()): string[] {
   if (state.mode !== "quick" && gstin && !GSTIN_RE.test(gstin)) issues.push("Customer GSTIN is not valid (15 characters)");
   if (totals.balance > 0) {
     const customer = selectedCustomer();
-    const namedNew = !customer && bill.saveCustomer && !WALK_IN.has(bill.customerName.trim().toLowerCase());
-    if (!customer && !namedNew) issues.push("Enter the customer's name (and keep “Save customer” on) for a credit or part-paid bill");
     if (customer && n(customer.credit_limit) > 0 && n(customer.outstanding) + totals.balance > n(customer.credit_limit)) issues.push(`Credit limit ${rupees(customer.credit_limit)} exceeded — already due ${rupees(customer.outstanding)}`);
   }
   return issues;
@@ -1279,7 +1279,7 @@ function stockPage(): string {
   const stockLabel = state.mode === "quick" ? "Non-GST stock" : state.mode === "all" ? "Stock (total)" : "GST stock";
   return `<div class="list-layout"><section class="panel"><div class="panel-title"><div><h2>Product catalogue</h2><p>${state.products.length} active products</p></div><input id="stock-search" class="small-search" placeholder="Search name, barcode, HSN" value="${escape(state.stockQuery)}"></div>
     <div class="table-wrap">${state.products.length ? `<table id="stock-table"><thead><tr><th>Product / barcode</th><th>HSN</th>${all ? "<th>GST stock</th><th>Non-GST</th><th>Total</th>" : "<th>Stock</th>"}<th>Reorder</th><th class="right">Purchase</th><th class="right">Sale</th><th></th></tr></thead><tbody>${state.products.map(product => `<tr data-search="${searchText(product.name, product.barcode, product.hsn)}" class="${n(product.stock_qty) <= n(product.reorder_level) ? "low-row" : ""} ${product.id === state.editingProductId ? "editing-row" : ""}"><td><b>${escape(product.name)}</b><small>${escape(product.barcode || "No barcode")}</small></td><td>${escape(product.hsn || "—")}</td>${all ? `<td>${number(product.stock_gst)} ${escape(product.unit)}</td><td>${number(product.stock_quick)} ${escape(product.unit)}</td><td><b>${number(product.stock_all)} ${escape(product.unit)}</b></td>` : `<td>${number(product.stock_qty)} ${escape(product.unit)}</td>`}<td>${number(product.reorder_level)}</td><td class="right">${rupees(product.purchase_price)}</td><td class="right">${rupees(product.sale_price)}</td><td class="right"><button class="text-button" data-edit-product="${product.id}">Edit</button><button class="text-button danger" data-delete-product="${product.id}">Delete</button></td></tr>`).join("")}</tbody></table>` : empty("No products yet", "<p>Add your first rice or by-product using the form.</p>")}</div></section>
-    <section class="panel product-form"><div class="panel-title"><div><h2>${editing ? "Edit product" : "Add product"}</h2><p>${editing ? `Editing ${escape(editing.name)}` : "Barcode, GST and opening stock"}</p></div>${editing ? `<button class="text-button" id="cancel-edit-product">Cancel</button>` : ""}</div><form id="product-form"><div class="form-grid one"><label>Product name<input name="name" required placeholder="e.g. Ponni Rice 25 kg" value="${p("name")}"></label><label>Barcode<input name="barcode" placeholder="Scan / type barcode" value="${p("barcode")}"></label><label>HSN / SAC<input name="hsn" placeholder="e.g. 10063010" value="${p("hsn")}"></label><div class="form-grid two"><label>Sold as<select name="unit">${options(Array.from(new Set(["bag", "kg", "pack", "pcs", "quintal", unit])), unit)}</select></label><label>Bag size (kg)<input name="bag_size" type="number" min="0" step="0.01" placeholder="e.g. 25 — only for bags" value="${editing ? escape(n(editing.bag_size) || bagSize(editing) || "") : ""}"></label></div><div class="form-grid two"><label>${editing ? "Current" : "Opening"} ${stockLabel}<input name="stock_qty" type="number" min="0" step="0.01" value="${p("stock_qty", 0)}"${all ? ' disabled title="Switch to Sales or Q.Sales to change stock"' : ""}></label></div><div class="form-grid two"><label>Reorder level<input name="reorder_level" type="number" min="0" step="0.01" value="${p("reorder_level", 0)}"></label><label>Purchase price<input name="purchase_price" type="number" min="0" step="0.01" value="${p("purchase_price", 0)}"></label></div><label>Sale price (before GST)<input name="sale_price" required type="number" min="0" step="0.01" value="${p("sale_price")}"></label><div class="form-grid three"><label>CGST %<input name="cgst_rate" type="number" min="0" step="0.01" value="${p("cgst_rate", 2.5)}"></label><label>SGST %<input name="sgst_rate" type="number" min="0" step="0.01" value="${p("sgst_rate", 2.5)}"></label><label>IGST %<input name="igst_rate" type="number" min="0" step="0.01" value="${p("igst_rate", 5)}"></label></div></div><button class="primary wide">${editing ? "Save changes" : "Add product"}</button></form></section>
+    <section class="panel product-form"><div class="panel-title"><div><h2>${editing ? "Edit product" : "Add product"}</h2><p>${editing ? `Editing ${escape(editing.name)}` : "Barcode, GST and opening stock"}</p></div>${editing ? `<button class="text-button" id="cancel-edit-product">Cancel</button>` : ""}</div><form id="product-form"><div class="form-grid one"><label>Product name<input name="name" required placeholder="e.g. Ponni Rice 25 kg" value="${p("name")}"></label><label>Barcode<input name="barcode" placeholder="Scan / type barcode" value="${p("barcode")}"></label><label>HSN / SAC<input name="hsn" placeholder="e.g. 10063010" value="${p("hsn")}"></label><div class="form-grid two"><label>Sold as<select name="unit">${options(Array.from(new Set(["bag", "kg", "pack", "pcs", "quintal", unit])), unit)}</select></label><label>Bag size (kg)<input name="bag_size" type="number" min="0" step="0.01" placeholder="e.g. 25 — only for bags" value="${editing ? escape(n(editing.bag_size) || bagSize(editing) || "") : ""}"></label></div><div class="form-grid one"><label>${editing ? "Current" : "Opening"} ${stockLabel}<input name="stock_qty" type="number" min="0" step="0.01" value="${p("stock_qty", 0)}"${all ? ' disabled title="Switch to Sales or Q.Sales to change stock"' : ""}></label></div><div class="form-grid two"><label>Reorder level<input name="reorder_level" type="number" min="0" step="0.01" value="${p("reorder_level", 0)}"></label><label>Purchase price<input name="purchase_price" type="number" min="0" step="0.01" value="${p("purchase_price", 0)}"></label></div><label>Sale price (before GST)<input name="sale_price" required type="number" min="0" step="0.01" value="${p("sale_price")}"></label><div class="form-grid three"><label>CGST %<input name="cgst_rate" type="number" min="0" step="0.01" value="${p("cgst_rate", 2.5)}"></label><label>SGST %<input name="sgst_rate" type="number" min="0" step="0.01" value="${p("sgst_rate", 2.5)}"></label><label>IGST %<input name="igst_rate" type="number" min="0" step="0.01" value="${p("igst_rate", 5)}"></label></div></div><button class="primary wide">${editing ? "Save changes" : "Add product"}</button></form></section>
     <section class="panel transfer-form"><div class="panel-title"><div><h2>Transfer stock</h2><p>Move quantity between GST and Non-GST stock</p></div></div><form id="transfer-form"><div class="form-grid one"><label>Product<select name="product_id" required><option value="">Select product</option>${state.products.map(product => `<option value="${product.id}">${escape(product.name)} · GST ${number(product.stock_gst)} / Non-GST ${number(product.stock_quick)} ${escape(product.unit)}</option>`).join("")}</select></label><div class="form-grid two"><label>Direction<select name="direction"><option value="gst_to_quick">GST → Non-GST</option><option value="quick_to_gst">Non-GST → GST</option></select></label><label>Quantity<input name="quantity" type="number" min="0.01" step="0.01" required></label></div></div><button class="secondary wide">Transfer</button></form></section></div>`;
 }
 
@@ -1300,8 +1300,8 @@ function applyTableFilter(tableId: string, query: string): void {
 function paymentsPage(): string {
   const payments = state.payments;
   const dueCustomers = state.customers.filter(customer => n(customer.outstanding) > 0);
-  return `<div class="list-layout"><section class="panel"><div class="panel-title"><div><h2>Payment history</h2><p>Collections and bill payments</p></div></div>${!payments ? loadingBlock() : payments.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Customer</th><th>Mode</th><th>Reference</th><th class="right">Amount</th></tr></thead><tbody>${payments.map(payment => `<tr><td>${escape(payment.payment_date)}</td><td><b>${escape(payment.customer_name)}</b><small>${escape(payment.notes || "")}</small></td><td>${escape(payment.payment_mode)}</td><td>${escape(payment.reference_no || "—")}</td><td class="right"><b>${rupees(payment.amount)}</b></td></tr>`).join("")}</tbody></table></div>` : empty("No payments recorded yet")}</section>
-  <section class="panel customer-form"><div class="panel-title"><div><h2>Record payment</h2><p>Reduces the customer's outstanding balance</p></div></div>${dueCustomers.length ? `<form id="payment-form"><div class="form-grid one"><label>Customer<select name="customer_id" id="payment-customer" required><option value="">Select customer</option>${dueCustomers.map(customer => `<option value="${customer.id}">${escape(customer.name)} · Due ${rupees(customer.outstanding)}</option>`).join("")}</select></label><label>Payment date<input name="payment_date" type="date" value="${today()}" required></label><label>Amount<input name="amount" id="payment-amount" required type="number" min="0.01" step="0.01"></label><label>Payment mode<select name="payment_mode">${options(["Cash", "UPI", "Bank Transfer", "Card"], "Cash")}</select></label><label>Reference no.<input name="reference_no" placeholder="UPI / bank ref"></label><label>Notes<textarea name="notes" rows="2"></textarea></label></div><button class="primary wide">Record payment</button></form>` : `<div class="healthy">✓ No customer has an outstanding balance.</div>`}</section></div>`;
+  return `<div class="list-layout" ${dueCustomers.length ? "" : 'style="grid-template-columns: minmax(0, 1fr)"'}><section class="panel"><div class="panel-title"><div><h2>Payment history</h2><p>Collections and bill payments</p></div></div>${!payments ? loadingBlock() : payments.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Customer</th><th>Mode</th><th>Reference</th><th class="right">Amount</th></tr></thead><tbody>${payments.map(payment => `<tr><td>${escape(payment.payment_date)}</td><td><b>${escape(payment.customer_name)}</b><small>${escape(payment.notes || "")}</small></td><td>${escape(payment.payment_mode)}</td><td>${escape(payment.reference_no || "—")}</td><td class="right"><b>${rupees(payment.amount)}</b></td></tr>`).join("")}</tbody></table></div>` : empty("No payments recorded yet")}</section>
+  ${dueCustomers.length ? `<section class="panel customer-form"><div class="panel-title"><div><h2>Record payment</h2><p>Reduces the customer's outstanding balance</p></div></div><form id="payment-form"><div class="form-grid one"><label>Customer<select name="customer_id" id="payment-customer" required><option value="">Select customer</option>${dueCustomers.map(customer => `<option value="${customer.id}">${escape(customer.name)} · Due ${rupees(customer.outstanding)}</option>`).join("")}</select></label><label>Payment date<input name="payment_date" type="date" value="${today()}" required></label><label>Amount<input name="amount" id="payment-amount" required type="number" min="0.01" step="0.01"></label><label>Payment mode<select name="payment_mode">${options(["Cash", "UPI", "Bank Transfer", "Card"], "Cash")}</select></label><label>Reference no.<input name="reference_no" placeholder="UPI / bank ref"></label><label>Notes<textarea name="notes" rows="2"></textarea></label></div><button class="primary wide">Record payment</button></form></section>` : ""}</div>`;
 }
 
 // ---------- reports ----------
@@ -1317,7 +1317,7 @@ function reportsPage(): string {
   const typeStrip = state.mode === "all" ? `<section class="panel type-strip">${typeRow("gst", "Sales")}${typeRow("quick", "Q.Sales")}</section>` : "";
   return `${filter}${typeStrip}
     <div class="stats-grid report-stats">${state.mode === "quick" ? stat("Sales", rupees(sales.total), `${n(sales.invoices)} quick bills · no GST`, "teal") : stat("Taxable sales", rupees(sales.taxable), `${n(sales.invoices)} invoices · ${rupees(sales.total)} incl. GST`, "teal")}${state.mode === "quick" ? "" : stat("GST collected", rupees(sales.gst), "CGST + SGST + IGST", "blue")}${stat("Purchases", rupees(purchases.total), `${n(purchases.bills)} supplier bills`, "orange")}${stat("Receivable now", rupees(receivable.total), `Collected in period: ${rupees(payments.total)}`, "red")}</div>
-    <div class="two-col"><section class="panel"><div class="panel-title"><div><h2>GST summary by HSN</h2><p>Item sales in the selected period</p></div></div>${gstRows.length ? `<div class="table-wrap"><table><thead><tr><th>HSN</th><th class="right">Taxable</th><th class="right">CGST</th><th class="right">SGST</th><th class="right">IGST</th></tr></thead><tbody>${gstRows.map(row => `<tr><td>${escape(row.hsn || "—")}</td><td class="right">${rupees(row.taxable_value)}</td><td class="right">${rupees(row.cgst)}</td><td class="right">${rupees(row.sgst)}</td><td class="right">${rupees(row.igst)}</td></tr>`).join("")}</tbody></table></div>` : empty(state.mode === "quick" ? "Without-GST bills carry no GST" : "No GST sales in this period")}</section>
+    <div class="two-col report-cols"><section class="panel"><div class="panel-title"><div><h2>GST summary by HSN</h2><p>Item sales in the selected period</p></div></div>${gstRows.length ? `<div class="table-wrap"><table><thead><tr><th>HSN</th><th class="right">Taxable</th><th class="right">CGST</th><th class="right">SGST</th><th class="right">IGST</th></tr></thead><tbody>${gstRows.map(row => `<tr><td>${escape(row.hsn || "—")}</td><td class="right">${rupees(row.taxable_value)}</td><td class="right">${rupees(row.cgst)}</td><td class="right">${rupees(row.sgst)}</td><td class="right">${rupees(row.igst)}</td></tr>`).join("")}</tbody></table></div>` : empty(state.mode === "quick" ? "Without-GST bills carry no GST" : "No GST sales in this period")}</section>
     <section class="panel"><div class="panel-title"><div><h2>Sales register</h2><p>${invoiceRows.length} invoice${invoiceRows.length === 1 ? "" : "s"} in the period</p></div></div>${invoiceRows.length ? `<div class="table-wrap short"><table><thead><tr><th>Invoice</th><th>Customer</th><th class="right">Total</th><th></th></tr></thead><tbody>${invoiceRows.map(row => `<tr><td><b>${escape(row.invoice_no)}</b>${quickTag(row)}<small>${escape(row.invoice_date)}</small></td><td>${escape(row.customer_name)}</td><td class="right">${rupees(row.grand_total)}</td><td class="right nowrap">${isQuick(row) ? "" : `<button class="text-button" data-print="a4" data-id="${row.id}">A4</button> · `}<button class="text-button" data-print="thermal" data-id="${row.id}">${paperKey()}"</button></td></tr>`).join("")}</tbody></table></div>` : empty("No invoices in this period")}</section></div>`;
 }
 
@@ -1340,27 +1340,39 @@ async function exportSalesCsv(): Promise<void> {
 // ---------- backup ----------
 function backupPage(): string {
   const drives = state.drives;
-  return `<div class="backup-layout"><section class="panel backup-hero"><div class="shield">⌁</div><div><h2>Encrypted USB backup</h2><p>Your database is saved as an encrypted <b>.rmbk</b> file on a removable drive. It can be restored only through this POS with the backup password.</p><ul><li>Consistent snapshot taken while the app is running</li><li>Password-protected, authenticated encryption</li><li>Restore keeps a safety copy of the current data</li></ul></div></section>
-  <div class="two-col"><section class="panel"><div class="panel-title"><div><h2>Create USB backup</h2><p>Plug in a pen drive, then refresh.</p></div><button id="refresh-drives" class="text-button">Refresh drives</button></div>${!drives ? loadingBlock() : `<form id="backup-form"><label>USB drive<select id="backup-drive" required><option value="">Select removable drive</option>${drives.map(drive => `<option value="${escape(drive.path)}">${escape(drive.label)} — ${escape(drive.path)}</option>`).join("")}</select></label><label>Backup password<input id="backup-password" required type="password" minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></label><label>Confirm password<input id="backup-confirm" required type="password" minlength="8" autocomplete="new-password"></label><button class="primary wide" ${drives.length ? "" : "disabled"}>Create encrypted backup</button></form>${drives.length ? "" : `<p class="notice">No removable drive detected. Insert a USB drive and press Refresh drives.</p>`}`}</section>
-  <section class="panel"><div class="panel-title"><div><h2>Restore backup</h2><p>Replaces current data after making a safety copy.</p></div></div><form id="restore-form"><label>Backup file path<input id="restore-file" required placeholder="E:\\RajamaniPOS-YYYYMMDD-HHMMSS.rmbk"></label><label>Backup password<input id="restore-password" required type="password" autocomplete="current-password"></label><button class="danger-button wide">Restore encrypted backup</button></form><p class="notice">Restore only when no billing is in progress.</p></section></div></div>`;
+  return `<div class="backup-layout">
+  <div class="two-col"><section class="panel"><div class="panel-title"><div><h2>Create backup</h2><p>Saved on this computer. A pen drive is optional.</p></div><button id="refresh-drives" class="text-button">Refresh drives</button></div>${!drives ? loadingBlock() : `<form id="backup-form"><label>Save to<select id="backup-drive" required>${drives.map(drive => `<option value="${escape(drive.path)}">${escape(drive.label)} — ${escape(drive.path)}</option>`).join("")}</select></label><label>Backup password<input id="backup-password" required type="password" minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></label><label>Confirm password<input id="backup-confirm" required type="password" minlength="8" autocomplete="new-password"></label><button class="primary wide">Create encrypted backup</button></form>`}</section>
+  <section class="panel"><div class="panel-title"><div><h2>Restore backup</h2><p>Replaces current data after making a safety copy.</p></div></div><form id="restore-form"><label>Backup file path<input id="restore-file" required list="local-backups" placeholder="Pick a saved backup or paste a path"><datalist id="local-backups">${state.localBackups.map(file => `<option value="${escape(file.path)}">${escape(file.name)}</option>`).join("")}</datalist></label><label>Backup password<input id="restore-password" required type="password" autocomplete="current-password"></label><button class="danger-button wide">Restore encrypted backup</button></form><p class="notice">Restore only when no billing is in progress.</p></section></div></div>`;
 }
 
 // ---------- license ----------
-// In the Windows app the license is picked by path, so the service can delete
-// the file after installing it (single use). The browser can only upload content.
-const licenseUpload = (className: string, text: string) => isTauri()
-  ? `<button class="${className}" id="license-pick">${text}</button>`
-  : `<label class="${className}">${text}<input id="license-file" type="file" accept=".lic"></label>`;
+// Renewal: the admin enters the admin password and a new expiry date. No license file.
+const renewForm = (primary: boolean) => `<form id="license-form" class="license-form">
+  <label>Admin password<input name="password" type="password" autocomplete="off" required></label>
+  <label>New expiry date<input name="expires" type="date" min="${today()}" required></label>
+  <button class="${primary ? "primary" : "secondary"}">Renew license</button></form>`;
 
 function licenseGate(): string {
-  return `<div class="panel connection-error"><div class="error-icon">!</div><h2>License required</h2><p>${escape(state.licenseBlocked)}</p><div class="license-actions">${licenseUpload("primary", "Upload license file")}<button class="secondary" id="license-retry">Try again</button></div></div>`;
+  return `<div class="panel connection-error"><div class="error-icon">!</div><h2>License required</h2><p>${escape(state.licenseBlocked)}</p>${renewForm(true)}<div class="license-actions"><button class="secondary" id="license-retry">Try again</button></div></div>`;
 }
+
+const adminPasswordForm = () => `<form id="admin-password-form" class="license-form"><label>Current password<input name="current" type="password" autocomplete="current-password" required></label><label>New password<input name="new" type="password" minlength="6" autocomplete="new-password" required></label><label>Repeat new password<input name="repeat" type="password" minlength="6" autocomplete="new-password" required></label><button class="primary">Change password</button></form>`;
 
 function licenseCard(): string {
   const license = state.license;
-  if (!license || license.required === false) return "";
-  const summary = license.valid ? `Licensed to <b>${escape(license.customer)}</b> until <b>${escape(license.expires)}</b> (${n(license.days_left)} days left, GMT).${license.clock_verified ? "" : " Clock not yet checked online — connect to the internet."}` : escape(license.reason);
-  return `<hr><h3>License</h3><p>${summary}</p>${licenseUpload("text-button", "Upload renewed license")}`;
+  if (!license) return "";
+  const expiry = String(license.expires || "");
+  // A license is valid through the whole expiry day in GMT, so it really ends at 00:00 GMT the next day.
+  const endsAt = expiry ? new Date(new Date(`${expiry}T00:00:00Z`).getTime() + 86_400_000) : undefined;
+  const shown = endsAt ? endsAt.toLocaleString("en-IN", { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" }).replace(/\b(am|pm)\b/, m => m.toUpperCase()) + " IST" : "";
+  const msLeft = endsAt ? endsAt.getTime() - Date.now() : NaN;
+  const days = Math.floor(Math.abs(msLeft) / 86_400_000), hours = Math.floor(Math.abs(msLeft) % 86_400_000 / 3_600_000);
+  const span = `${days ? `${days} day${days === 1 ? "" : "s"} ` : ""}${hours} hr`;
+  const remaining = Number.isNaN(msLeft) ? "" : msLeft < 0 ? `expired ${span} ago` : `${span} left`;
+  const summary = !expiry && license.required === false ? "No expiry date set. Use Renew license to set one."
+    : license.valid || license.required === false ? `Expires <b>${escape(shown)}</b> — <b>${remaining}</b>.${license.required === false || license.clock_verified ? "" : " Clock not yet checked online — connect to the internet."}`
+    : escape(license.reason);
+  return `<hr><h3>License</h3><p>${summary}</p><button type="button" class="secondary" id="toggle-license">${state.licenseOpen ? "Close" : "Renew license"}</button>${state.licenseOpen ? renewForm(true) : ""}<h3>Admin password</h3><button type="button" class="secondary" id="toggle-admin-pw">${state.adminPwOpen ? "Close" : "Change admin password"}</button>${state.adminPwOpen ? adminPasswordForm() : ""}`;
 }
 
 // The POS opens only after the service confirms a valid license.
@@ -1375,27 +1387,15 @@ async function checkLicense(): Promise<void> {
   if (!state.licenseBlocked) void loadPage();
 }
 
-async function uploadLicense(input: HTMLInputElement): Promise<void> {
-  const file = input.files?.[0];
-  input.value = "";
-  if (file) await installLicense({ content: await file.text() });
-}
-
-async function pickLicenseFile(): Promise<void> {
-  const path = await openFileDialog({ multiple: false, directory: false, filters: [{ name: "License file", extensions: ["lic"] }] });
-  if (typeof path === "string") await installLicense({ path });
-}
-
-async function installLicense(body: RecordData): Promise<void> {
-  try {
-    state.license = await post<RecordData>("/license", body);
-    if (state.license.file_removed === false) toast(`License active until ${state.license.expires}. Delete the .lic file yourself — it could not be removed.`, "info");
-    else toast(`License active until ${state.license.expires}${state.license.file_removed ? ". The license file was used up and removed." : ""}`);
+async function renewLicense(form: HTMLFormElement, button: HTMLButtonElement | null): Promise<void> {
+  return busy(button, async () => {
+    state.license = await post<RecordData>("/license/renew", formData(form));
+    toast(`License renewed until ${state.license.expires}`);
+    state.licenseOpen = false;
     state.licenseBlocked = "";
+    draw();
     void loadPage();
-  } catch (error) {
-    toast(errorText(error, "Could not install the license"), "error");
-  }
+  }, "Could not renew the license");
 }
 
 // ---------- settings ----------
@@ -1514,6 +1514,7 @@ async function handleSubmit(form: HTMLFormElement): Promise<void> {
         const result = await post<RecordData>("/backup/create", { drive_path: field<HTMLSelectElement>("#backup-drive")!.value, password });
         form.reset();
         toast(`Encrypted backup created: ${result.file}`);
+        void api<RecordData[]>("/backup/local").then(data => { state.localBackups = data; draw(); }).catch(() => undefined);
       }, "Could not create backup");
     }
     case "restore-form":
@@ -1525,6 +1526,18 @@ async function handleSubmit(form: HTMLFormElement): Promise<void> {
         toast("Backup restored successfully");
         await loadPage();
       }, "Could not restore backup");
+    case "admin-password-form": {
+      const values = formData(form);
+      if (values.new !== values.repeat) return toast("The new passwords do not match", "error");
+      return busy(button, async () => {
+        await post("/admin/password", { current: values.current, new: values.new });
+        form.reset();
+        toast("Admin password changed");
+        state.adminPwOpen = false;
+        draw();
+      }, "Could not change the password");
+    }
+    case "license-form": return void renewLicense(form, button);
     case "printer-form": return busy(button, async () => {
       const values = formData(form);
       if (String(values.paper_width) !== paperKey()) values.usb_columns = String(PAPERS[String(values.paper_width)]?.defaultCols ?? 64); // new paper: reset characters per line
@@ -1585,8 +1598,9 @@ app.addEventListener("click", event => {
     case "refresh-drives": state.drives = undefined; draw(); return void loadPage();
     case "export-report": return void exportSalesCsv();
     case "retry": return void loadPage();
+    case "toggle-admin-pw": state.adminPwOpen = !state.adminPwOpen; return draw();
+    case "toggle-license": state.licenseOpen = !state.licenseOpen; return draw();
     case "license-retry": return void checkLicense();
-    case "license-pick": return void pickLicenseFile();
     case "logo-remove": return void post<RecordData>("/settings", { logo: "" }).then(data => { state.settings = data; toast("Logo removed", "info"); draw(); });
     case "usb-test": return void testUsbPrinter(target as HTMLButtonElement);
   }
@@ -1605,7 +1619,6 @@ app.addEventListener("input", event => {
 
 app.addEventListener("change", event => {
   const target = event.target as HTMLInputElement;
-  if (target.id === "license-file") return void uploadLicense(target);
   if (target.id === "logo-file") return void uploadLogo(target);
   if (state.page === "billing" && billingChange(target)) return;
   if (target.id === "payment-customer") {
@@ -2010,11 +2023,12 @@ function buildEstimateHtml(invoice: Invoice): string {
     <div><b style="font-size:18px">${escape(business.business_name || "Rajamani Rice Mill")}</b></div>${business.tagline ? `<div>${escape(business.tagline)}</div>` : ""}
     <div>${escape(business.address || "")}</div>${business.phone ? `<div>Ph: ${escape(business.phone)}</div>` : ""}<b>ESTIMATE</b></div><hr>
     <div class="row"><span>No : ${escape(invoice.invoice_no)}</span><span>Date : ${escape(formatBillDate(invoice.invoice_date))}</span></div>
+    <div style="text-align:right">Time : ${escape(billTime(invoice))}</div>
     <div>Party : ${escape(invoice.customer_name)}</div><hr>
     <table><thead><tr><th>Item</th><th class="r">Weight</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr></thead><tbody>${rows}</tbody></table><hr>
     <div class="net"><span>Net Amt.</span><span>${money(invoice.grand_total)}</span></div>
     ${n(invoice.paid_amount) && n(invoice.balance_amount) ? `<div class="row"><span>Paid (${escape(invoice.payment_mode)})</span><span>${money(invoice.paid_amount)}</span></div><div class="row"><b>Balance due</b><b>${money(invoice.balance_amount)}</b></div>` : ""}
-    <hr><div>Items : ${invoice.items.length}</div>${estimateSummary(invoice).map(text => `<div>${escape(text)}</div>`).join("")}<hr><div>${escape(billTime(invoice))}</div>
+    <hr><div>Items : ${invoice.items.length}</div>${estimateSummary(invoice).map(text => `<div>${escape(text)}</div>`).join("")}
   </body></html>`;
 }
 
@@ -2025,7 +2039,7 @@ function buildThermalInvoiceHtml(invoice: Invoice): string {
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escape(invoice.invoice_no)}</title><style>
     @page { margin: 2mm; } * { box-sizing:border-box } body { font-family: Arial, sans-serif; color:#111; margin:0 auto; font-size:13px; width:100%; max-width:${paper().mm}mm } h1,h2,p { margin:0 } .center{text-align:center}.head{border-bottom:1px solid #111;padding-bottom:8px;margin-bottom:8px}.name{font-size:19px;font-weight:700}.meta{display:flex;justify-content:space-between;gap:8px;margin:9px 0}.box{border:1px solid #111;padding:6px;flex:1}.box p{line-height:1.45}table{width:100%;border-collapse:collapse;margin:8px 0}th,td{padding:5px 3px;vertical-align:top;text-align:left;border-bottom:1px dashed #777}th{text-transform:uppercase;font-size:11px}th.right,td.right{text-align:right}td.right{white-space:nowrap}.total{margin-left:auto;width:100%;border-top:1px solid #111;padding-top:5px}.total div{display:flex;justify-content:space-between;padding:2px 0}.grand{font-size:18px;font-weight:bold;border-top:1px solid #111;margin-top:4px;padding-top:5px}.foot{margin-top:14px;text-align:center;font-size:11px}small{color:#333}.logo{display:block;margin:0 auto 6px;max-width:60%;max-height:90px}</style></head><body>
     <div class="head center">${business.logo ? `<img class="logo" src="${escape(business.logo)}" alt="">` : ""}<div class="name">${escape(business.business_name || "Rajamani Rice Mill")}</div><p>${escape(business.address || "")} ${business.phone ? `· ${escape(business.phone)}` : ""}</p>${business.gstin && !isQuick(invoice) ? `<p>GSTIN: ${escape(business.gstin)} · State: ${escape(business.state || "")}</p>` : ""}<h2>${isQuick(invoice) ? "ESTIMATE" : "GST BILL"}</h2></div>
-    <div class="meta"><div class="box"><b>${isQuick(invoice) ? "Estimate no." : "Invoice"}</b><p>${escape(invoice.invoice_no)}<br>${escape(formatBillDate(invoice.invoice_date))}</p></div><div class="box"><b>Bill to</b><p>${escape(invoice.customer_name)}${invoice.customer_phone ? `<br>${escape(invoice.customer_phone)}` : ""}${invoice.customer_gstin ? `<br>GSTIN: ${escape(invoice.customer_gstin)}` : ""}${invoice.customer_address ? `<br>${escape(invoice.customer_address)}` : ""}</p></div></div>
+    <div class="meta"><div class="box"><b>${isQuick(invoice) ? "Estimate no." : "Invoice"}</b><p>${escape(invoice.invoice_no)}<br>${escape(formatBillDate(invoice.invoice_date))}<br>${escape(billTime(invoice))}</p></div><div class="box"><b>Bill to</b><p>${escape(invoice.customer_name)}${invoice.customer_phone ? `<br>${escape(invoice.customer_phone)}` : ""}${invoice.customer_gstin ? `<br>GSTIN: ${escape(invoice.customer_gstin)}` : ""}${invoice.customer_address ? `<br>${escape(invoice.customer_address)}` : ""}</p></div></div>
     <table><thead><tr><th>Item</th><th class="right">Qty</th><th class="right">Rate</th><th class="right">Amount</th></tr></thead><tbody>${thermalRows}</tbody></table>
     <div class="total"><div><span>${isQuick(invoice) ? "Sub total" : "Taxable value"}</span><span>${rupees(invoice.subtotal)}</span></div>${n(invoice.cgst_total) ? `<div><span>CGST</span><span>${rupees(invoice.cgst_total)}</span></div>` : ""}${n(invoice.sgst_total) ? `<div><span>SGST</span><span>${rupees(invoice.sgst_total)}</span></div>` : ""}${n(invoice.igst_total) ? `<div><span>IGST</span><span>${rupees(invoice.igst_total)}</span></div>` : ""}${n(invoice.discount_total) ? `<div><span>Discount</span><span>-${rupees(invoice.discount_total)}</span></div>` : ""}<div><span>Round off</span><span>${rupees(invoice.round_off)}</span></div><div class="grand"><span>Grand total</span><span>${rupees(invoice.grand_total)}</span></div>${n(invoice.paid_amount) ? `<div><span>Paid (${escape(invoice.payment_mode)})</span><span>${rupees(invoice.paid_amount)}</span></div>` : ""}${n(invoice.balance_amount) ? `<div><span>Balance due</span><span>${rupees(invoice.balance_amount)}</span></div>` : ""}</div>
     <p class="foot">${isQuick(invoice) ? "Thank you · This is an estimate, not a tax invoice" : "Thank you for your business · Computer generated invoice"}</p></body></html>`;
@@ -2130,7 +2144,7 @@ const DOTS_PER_CHAR = 12;
 // Thermal paper sizes: print-head dots (12 per character), the default characters per line and the width used for the HTML bill.
 const PAPERS: Record<string, { label: string; chars: number; defaultCols: number; mm: number }> = {
   "2": { label: "2-inch", chars: 32, defaultCols: 30, mm: 48 },   // 58 mm paper, 384 dots
-  "3": { label: "3-inch", chars: 48, defaultCols: 44, mm: 72 },   // 80 mm paper, 576 dots
+  "3": { label: "3-inch", chars: 42, defaultCols: 40, mm: 68 },   // 80 mm paper, 72 mm print area = 512 dots
   "4": { label: "4-inch", chars: 69, defaultCols: 64, mm: 100 },  // 112 mm paper, 832 dots
 };
 const paperKey = () => (String(state.settings?.paper_width) in PAPERS ? String(state.settings?.paper_width) : "4");
@@ -2162,8 +2176,8 @@ class EscPos {
   line(text = ""): this { return this.text(text).raw(0x0a); }
   rule(char = "-"): this { return this.line(char.repeat(this.cols)); }
   /** Word-wraps to the paper width, optionally indenting continuation lines. */
-  wrap(text: string, indent = 0): this {
-    const width = this.cols - indent;
+  wrap(text: string, indent = 0, columns = this.cols): this {
+    const width = columns - indent;
     let current = "";
     const lines: string[] = [];
     for (const word of this.ascii(text).split(/\s+/).filter(Boolean)) {
@@ -2243,33 +2257,33 @@ async function buildEstimateEscPos(invoice: Invoice): Promise<Uint8Array> {
   const business = invoice.business || {};
   p.align("center");
   if (business.logo) { try { p.bytesOut(await logoRaster(String(business.logo))).line(); } catch { /* print without the logo */ } }
-  p.bold(true).big(true).wrap(String(business.business_name || "Rajamani Rice Mill")).big(false).bold(false);
+  p.bold(true).big(true).wrap(String(business.business_name || "Rajamani Rice Mill"), 0, Math.floor(cols / 2)).big(false).bold(false);
   if (business.tagline) p.wrap(String(business.tagline));
   if (business.address) p.wrap(String(business.address));
   if (business.phone) p.line(`Ph: ${business.phone}`);
   p.bold(true).line("ESTIMATE").bold(false).align("left").rule();
   p.pair(`No : ${invoice.invoice_no}`, `Date : ${formatBillDate(invoice.invoice_date)}`);
+  p.pair("", `Time : ${billTime(invoice)}`);
   p.wrap(`Party : ${invoice.customer_name}`);
   p.rule();
   const lines = estimateLines(invoice);
-  const wide = cols >= 44;
-  const rateW = 8, weightW = 7, qtyW = 4, amountW = 9;
+  const wide = cols >= 40; // narrow paper: item name on its own line, the columns on the line below
+  const rateW = wide ? 8 : 7, weightW = wide ? 7 : 6, qtyW = wide ? 4 : 4, amountW = wide ? 9 : 9;
   const itemW = cols - rateW - weightW - qtyW - amountW;
   const row = (rate: string, name: string, weight: string, qty: string, amount: string) =>
-    name.slice(0, itemW - 1).padEnd(itemW) + weight.padStart(weightW) + qty.padStart(qtyW) + rate.padStart(rateW) + amount.padStart(amountW);
-  if (wide) p.bold(true).line(row("Rate", "Item", "Weight", "Qty", "Amount")).bold(false);
-  else p.bold(true).line("Item").pair("Rate x Qty", "Amount").bold(false);
+    name.slice(0, name.length <= itemW && name === "Item" ? itemW : Math.max(0, itemW - 1)).padEnd(itemW) + weight.padStart(weightW) + qty.padStart(qtyW) + rate.padStart(rateW) + amount.padStart(amountW);
+  p.bold(true).line(row("Rate", "Item", "Weight", "Qty", "Amount")).bold(false);
   p.rule();
   for (const line of lines) {
     if (wide) { p.bold(true).line(row(line.rate, line.name, line.weight, line.qty, line.amount)).bold(false); if (line.name.length >= itemW) p.line(`  ${line.name}`); }
-    else { p.bold(true).wrap(`${line.name}${line.weight ? ` ${line.weight}` : ""}`).bold(false); p.pair(`${line.rate} x ${line.qty}`, line.amount); }
+    else { p.bold(true).wrap(line.name).bold(false); p.line(row(line.rate, "", line.weight, line.qty, line.amount)); }
   }
   p.rule();
   p.bold(true).big(true).pair("Net Amt.", money(invoice.grand_total), Math.floor(cols / 2)).big(false).bold(false);
   if (n(invoice.paid_amount) && n(invoice.balance_amount)) { p.pair(`Paid (${invoice.payment_mode})`, money(invoice.paid_amount)); p.bold(true).pair("Balance due", money(invoice.balance_amount)).bold(false); }
   p.rule().line(`Items : ${invoice.items.length}`);
   for (const text of estimateSummary(invoice)) p.line(text);
-  p.rule().line(billTime(invoice)).feed(cut ? 0 : 4);
+  p.rule().feed(cut ? 0 : 4);
   if (cut) p.cut();
   return p.done();
 }
@@ -2281,12 +2295,13 @@ async function buildEscPosInvoice(invoice: Invoice): Promise<Uint8Array> {
   const business = invoice.business || {};
   p.align("center");
   if (business.logo) { try { p.bytesOut(await logoRaster(String(business.logo))).line(); } catch { /* print without the logo */ } }
-  p.bold(true).big(true).wrap(String(business.business_name || "Rajamani Rice Mill")).big(false).bold(false);
+  p.bold(true).big(true).wrap(String(business.business_name || "Rajamani Rice Mill"), 0, Math.floor(cols / 2)).big(false).bold(false);
   if (business.address) p.wrap(String(business.address));
   if (business.phone) p.line(`Ph: ${business.phone}`);
   if (business.gstin && !isQuick(invoice)) p.line(`GSTIN: ${business.gstin}`);
   p.bold(true).line(isQuick(invoice) ? "ESTIMATE" : "GST BILL").bold(false).align("left").rule("=");
   p.pair(`${isQuick(invoice) ? "Est" : "Bill"}: ${invoice.invoice_no}`, formatBillDate(invoice.invoice_date));
+  p.pair("", `Time : ${billTime(invoice)}`);
   p.line(`To: ${invoice.customer_name}`);
   if (invoice.customer_phone) p.line(`Ph: ${invoice.customer_phone}`);
   if (invoice.customer_gstin) p.line(`GSTIN: ${invoice.customer_gstin}`);
@@ -2419,7 +2434,7 @@ async function buildCalcEscPos(): Promise<Uint8Array> {
   const settings = state.settings || {};
   p.align("center");
   if (settings.logo) { try { p.bytesOut(await logoRaster(String(settings.logo))).line(); } catch { /* print without the logo */ } }
-  p.bold(true).big(true).wrap(String(settings.business_name || "Rajamani Rice Mill")).big(false).bold(false);
+  p.bold(true).big(true).wrap(String(settings.business_name || "Rajamani Rice Mill"), 0, Math.floor(cols / 2)).big(false).bold(false);
   if (settings.tagline) p.wrap(String(settings.tagline));
   if (settings.address) p.wrap(String(settings.address));
   if (settings.phone) p.line(`Ph: ${settings.phone}`);
@@ -2427,7 +2442,7 @@ async function buildCalcEscPos(): Promise<Uint8Array> {
   const stamp = slipStamp();
   p.pair(`Date : ${stamp.date}`, stamp.time);
   p.rule();
-  const wide = cols >= 44;
+  const wide = cols >= 40;
   const qtyW = 6, rateW = 8, amountW = 10, itemW = cols - qtyW - rateW - amountW;
   const row = (name: string, qty: string, rate: string, amount: string) => name.slice(0, itemW - 1).padEnd(itemW) + qty.padStart(qtyW) + rate.padStart(rateW) + amount.padStart(amountW);
   if (wide) p.bold(true).line(row("Item", "Qty", "Rate", "Amount")).bold(false); else p.bold(true).line("Item").pair("Qty x Rate", "Amount").bold(false);
